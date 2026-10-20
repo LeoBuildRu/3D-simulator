@@ -336,25 +336,34 @@ class _GeometryCache:
     десятки тысяч вызовов GeomVertexReader на кадр, то есть дороже самой
     трассировки. Кэш снимает эту цену со всех кадров, кроме первого.
 
-    Ключ узла — это ЧТО (счётчик правок вершинных буферов) плюс ГДЕ (мировая
-    трансформация). Счётчик правок (GeomVertexData.get_modified) в Panda
-    глобален и только растёт, поэтому пересобранный меш никогда не совпадёт
-    ключом со старым — даже если его подвесили в тот же узел, с тем же числом
-    вершин и в ту же позу. Именно так каждое наполнение и попадает в кэш
-    как новая геометрия.
+    Ключ узла — это КТО (адрес PandaNode), ЧТО (счётчик правок вершинных
+    буферов) плюс ГДЕ (мировая трансформация). Счётчик правок
+    (GeomVertexData.get_modified) в Panda глобален и только растёт, поэтому
+    пересобранный меш никогда не совпадёт ключом со старым — даже если его
+    подвесили в тот же узел, с тем же числом вершин и в ту же позу. Именно
+    так каждое наполнение и попадает в кэш как новая геометрия.
 
-    Адрес узла как идентичность не годится: NodePath.node() отдаёт временную
-    обёртку, id() которой меняется от вызова к вызову, а слабую ссылку
-    PandaNode не поддерживает вовсе. Стабилен NodePath.get_key() — он один и
-    тот же у всех NodePath, указывающих на один узел.
+    КТО — это node().this, адрес C++-узла: Python-обёртка у node() каждая
+    новая, а адрес один. NodePath.get_key() на эту роль НЕ годится, хотя
+    так и задумывалось раньше: ключ принадлежит NodePathComponent, а
+    компонент живёт, лишь пока на него смотрит хоть один NodePath. На
+    GeomNode'ы, найденные обходом find_all_matches, не смотрит никто, и
+    каждый обход раздаёт им НОВЫЕ ключи — кэш промахивался на каждой
+    съёмке, вершины перечитывались, BVH пересобирался. Повторное
+    использование адреса умершего узла безвредно: ЧТО и ГДЕ сверяются всё
+    равно, а при их совпадении совпадают и треугольники.
+
+    Запись живёт ровно один обход сцены: что в последнем обходе не
+    встретилось (удалённый груз, старая поза), выбрасывается в sweep().
+    Потолка по числу записей нет — кэш равен сцене. Узлов в ней не единицы:
+    у FAW J6 с ultra-окружением их 24, и прежний FIFO на 32 записи держался
+    на грани — чуть богаче окружение, и он вытеснял бы нужные узлы на
+    каждом кадре.
     """
 
-    # Узлов в сцене единицы; потолок нужен только чтобы кэш не рос вечно на
-    # длинном прогоне, где каждое наполнение приносит новый меш груза.
-    MAX_ENTRIES = 32
-
     def __init__(self):
-        self._entries = {}
+        self._entries = {}   # записи прошлого обхода
+        self._seen = {}      # записи текущего обхода
 
     @staticmethod
     def _key(gnp):
@@ -371,25 +380,26 @@ class _GeometryCache:
             shape.append((vdata.get_num_rows(),
                           vdata.get_modified().get_seq(),
                           geom.get_modified().get_seq()))
-        return (rows, tuple(shape))
+        return (gnode.this, rows, tuple(shape))
 
     def get(self, node_path):
         """(ключ, (V, F) | None). Ключ уходит в подпись сцены — по ней
         решается, пересобирать ли BVH."""
-        ident = node_path.get_key()
         key = self._key(node_path)
-        cached = self._entries.get(ident)
-        if cached is not None and cached[0] == key:
-            return key, cached[1]
-        data = _geom_triangles(node_path)
-        if len(self._entries) >= self.MAX_ENTRIES:
-            # FIFO: словарь помнит порядок вставки, старейшая запись — первая.
-            self._entries.pop(next(iter(self._entries)), None)
-        self._entries[ident] = (key, data)
+        if key in self._entries:
+            data = self._entries[key]
+        else:
+            data = _geom_triangles(node_path)
+        self._seen[key] = data
         return key, data
+
+    def sweep(self):
+        """Конец обхода: оставить в кэше только встреченные в нём узлы."""
+        self._entries, self._seen = self._seen, {}
 
     def clear(self):
         self._entries.clear()
+        self._seen.clear()
 
 
 def _class_map(app):
@@ -398,6 +408,10 @@ def _class_map(app):
     Источник правды один: SegmentationRenderer._resolve_seg_nodes. Иначе
     метки в облаке точек и цвета в маске разъехались бы при любой правке
     состава сцены.
+
+    get_key() здесь, в отличие от кэша геометрии, надёжен: эти NodePath
+    держит само приложение (final_model, loaded_models, ...), их компоненты
+    живы, и обход от render приходит именно в них, с теми же ключами.
     """
     items = []
     seg = getattr(app, "segmentation_renderer", None)
@@ -817,8 +831,9 @@ class LidarScanner:
             # Подпись сцены = ключи её узлов. Тот же ключ, что у кэша,
             # поэтому изменившийся меш одновременно и промахивается мимо
             # кэша, и заставляет пересобрать BVH.
-            signature.append((gnp.get_key(), class_name, key))
+            signature.append((class_name, key))
             offset += len(verts)
+        self._cache.sweep()
 
         if not chunks_v:
             return None
