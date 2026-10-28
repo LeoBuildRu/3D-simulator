@@ -41,6 +41,8 @@ STAGES = {
     "main": Path(r"D:\IQoko\datasets\13.08\result\_stage"),
     "hardcase": Path(r"D:\IQoko\datasets\hardcase\result\_stage"),
     "newset": Path(r"D:\IQoko\datasets\newset\result\_stage"),
+    "colorset": Path(r"D:\IQoko\datasets\colorset\result\_stage"),
+    "clothset": Path(r"D:\IQoko\datasets\clothset\result\_stage"),
 }
 
 

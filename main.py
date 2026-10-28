@@ -1640,6 +1640,18 @@ class MyApp(ShowBase):
         ground_pos = self.ground_plane.getPos()
         plane_thickness = 0.05
 
+        # Плоскость нужна только ради x/y-отпечатка AABB кузова, но обязана его
+        # пересекать: иначе сервер отдаёт пустой результат («Failed to read
+        # result OBJ»). У наборов из bodygen в реестре ground_plane = 0, а дно
+        # кузова на z≈1.5 — переносим плоскость внутрь AABB.
+        if not (min_point.z < ground_pos.z < max_point.z):
+            fixed_z = min_point.z + 0.25 * aabb_size.z
+            print(f"[AABB] ground_plane z={ground_pos.z:.3f} вне кузова "
+                  f"[{min_point.z:.3f}, {max_point.z:.3f}] — ставлю "
+                  f"{fixed_z:.3f}")
+            self.ground_plane.setZ(fixed_z)
+            ground_pos = self.ground_plane.getPos()
+
         # Создаём плоскость и AABB как trimesh объекты
         full_plane_mesh = trimesh.creation.box(
             extents=[self.plane_size_x, self.plane_size_y, plane_thickness]
@@ -2759,14 +2771,26 @@ class MyApp(ShowBase):
         # --- 1. Textures ------------------------------------------------
         textures_dir_rel = set_config.get("textures_dir")
         if textures_dir_rel:
-            textures_basename = os.path.basename(textures_dir_rel.rstrip("/\\"))
-            textures_cache_dir = os.path.join(cache_dir, textures_basename)
-            os.makedirs(textures_cache_dir, exist_ok=True)
             try:
                 texture_files = self.tls_client.get_texture_list(textures_dir_rel)
             except Exception as exc:
                 print(f"[cache] get_texture_list({textures_dir_rel}) failed: {exc}")
                 texture_files = []
+                # У части старых наборов textures_dir в конфиге неверный
+                # (MAZ-6x4: textures/maz_tex -> 404), а сами текстуры лежат в
+                # textures/<набор>, куда и ссылается .bam (./MAZ-6x4/...).
+                # Без них кузов рендерится белым.
+                fallback = f"textures/{set_name}"
+                if fallback != textures_dir_rel:
+                    try:
+                        texture_files = self.tls_client.get_texture_list(fallback)
+                        textures_dir_rel = fallback
+                        print(f"[cache] текстуры набора взяты из {fallback}")
+                    except Exception:
+                        pass
+            textures_basename = os.path.basename(textures_dir_rel.rstrip("/\\"))
+            textures_cache_dir = os.path.join(cache_dir, textures_basename)
+            os.makedirs(textures_cache_dir, exist_ok=True)
             for filename in texture_files:
                 local_tex_path = os.path.join(textures_cache_dir, filename)
                 if not os.path.exists(local_tex_path):

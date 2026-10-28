@@ -67,7 +67,9 @@ def configure(dataset: str) -> None:
     global ROOT, RESULT, STAGE, PLAN_FILE, TOTAL, _PLAN_BUILDER, _PROMPT_BUILDER
     if dataset == "main":
         return
-    cfg = __import__("hardcase_config" if dataset == "hardcase" else "newset_config")
+    cfg = __import__({"hardcase": "hardcase_config", "newset": "newset_config",
+                      "colorset": "colorset_config",
+                      "clothset": "clothset_config"}[dataset])
     ROOT = cfg.ROOT
     RESULT = ROOT / "result"
     STAGE = RESULT / "_stage"
@@ -457,7 +459,18 @@ def do_stage(plan: list[dict]) -> None:
     STAGE.mkdir(parents=True, exist_ok=True)
     # Файл-якорь для date-gate внутри fix_ai_offset.py — создаём ПЕРВЫМ, чтобы
     # все сгенерированные позже кадры считались «после отсечки».
+    #
+    # ВАЖНО: имя якоря совпадает с именем реального кадра из датасета
+    # dataset_segmentation_random_cloth. Если такой кадр попал в план, пустышка
+    # займёт путь его будущего _ai.png, пайплайн сочтёт кадр готовым и молча
+    # пропустит его (так на clothset потерялся один кадр). Поэтому проверяем.
     ref = STAGE / CUTOFF_REFERENCE
+    clash = CUTOFF_REFERENCE[: -len("_ai.png")]
+    if any(rec["stem"] == clash for rec in plan):
+        raise SystemExit(
+            f"Имя файла-якоря {CUTOFF_REFERENCE} совпадает с кадром плана «{clash}».\n"
+            f"Смените CUTOFF_REFERENCE в fix_ai_offset.py и здесь, иначе этот кадр "
+            f"будет молча пропущен при генерации.")
     if not ref.exists():
         ref.write_bytes(b"")
     n = 0
@@ -796,9 +809,10 @@ def print_plan(plan: list[dict]) -> None:
 # ─────────────────────────── CLI ───────────────────────────
 def main(argv=None):
     ap = argparse.ArgumentParser(description="AI-обработка и сборка сегментационного датасета.")
-    ap.add_argument("--dataset", choices=["main", "hardcase", "newset"], default="main",
+    ap.add_argument("--dataset", choices=["main", "hardcase", "newset", "colorset", "clothset"], default="main",
                     help="main = 13.08 (500), hardcase = сложные случаи (250), "
-                         "newset = сложные случаи на свежем пуле (300)")
+                         "newset = сложные случаи на свежем пуле (300), "
+                         "colorset = разноцветные наполнения (300)")
     ap.add_argument("--stage-step", dest="step", default="plan",
                     choices=["plan", "stage", "generate", "fix", "crest", "finalize", "all"])
     ap.add_argument("--max", type=int, default=DEFAULT_MAX_PER_RUN,

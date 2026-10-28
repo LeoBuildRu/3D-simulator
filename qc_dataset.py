@@ -39,8 +39,10 @@ ROOTS = {
     "main": pathlib.Path(r"D:\IQoko\datasets\13.08\result"),
     "hardcase": pathlib.Path(r"D:\IQoko\datasets\hardcase\result"),
     "newset": pathlib.Path(r"D:\IQoko\datasets\newset\result"),
+    "colorset": pathlib.Path(r"D:\IQoko\datasets\colorset\result"),
+    "clothset": pathlib.Path(r"D:\IQoko\datasets\clothset\result"),
 }
-CARGO, BODY = (253, 2, 2), (40, 85, 243)
+CARGO, BODY, CLOTH = (253, 2, 2), (40, 85, 243), (255, 128, 0)
 
 
 def final_path(stage: pathlib.Path, stem: str):
@@ -65,7 +67,7 @@ def score_one(stage: pathlib.Path, stem: str):
     if ai.shape != (h, w):
         ai = cv2.resize(ai, (w, h), interpolation=cv2.INTER_AREA)
     out = {}
-    for name, rgb in (("body", BODY), ("cargo", CARGO)):
+    for name, rgb in (("body", BODY), ("cargo", CARGO), ("cloth", CLOTH)):
         m = (np.all(seg[:, :, ::-1] == rgb, axis=-1).astype(np.uint8)) * 255
         if m.sum() <= 255 * 3000:
             out[name] = None
@@ -103,7 +105,9 @@ def main():
             print(f"  {i}/{len(plan)}", flush=True)
     print(f"\nоценено кадров: {len(rows)}")
 
-    for key in ("body", "cargo"):
+    for key in ("body", "cargo", "cloth"):
+        if not any(s.get(key) is not None for _, s in rows):
+            continue
         print(f"\n=== {key} ===")
         print("  всего     ", stats([s[key] for _, s in rows]))
         for field in ("scene", "fill", "material"):
@@ -119,9 +123,12 @@ def main():
         sc = r.get("scene", "-")
         print(f"  {v:+7.2f}  {sc:5s} {r['material']:5s} {r['fill']:7s} {r['stem']}")
 
+    # Брак по геометрии — любой класс, ушедший ниже порога. В датасете с тканью
+    # именно cloth несёт основную нагрузку, поэтому он тоже в счёт.
     bad = sorted({r["stem"] for r, s in rows
-                  if s["body"] is not None and s["body"] < args.threshold})
-    print(f"\nхуже порога {args.threshold} по кузову: {len(bad)}")
+                  if any(s.get(k) is not None and s[k] < args.threshold
+                         for k in ("body", "cargo", "cloth"))})
+    print(f"\nхуже порога {args.threshold} хотя бы по одному классу: {len(bad)}")
     if args.redo_out:
         pathlib.Path(args.redo_out).write_text("\n".join(bad), encoding="utf-8", newline="\n")
         print(f"список записан: {args.redo_out}")
