@@ -23,9 +23,10 @@ from PyQt6.QtWidgets import (
     QDialog, QWidget, QFrame, QLabel, QPushButton, QCheckBox, QRadioButton,
     QButtonGroup, QSpinBox, QDoubleSpinBox, QLineEdit, QVBoxLayout,
     QHBoxLayout, QGridLayout, QScrollArea, QSizePolicy, QFileDialog,
-    QColorDialog, QStackedWidget,
+    QColorDialog, QStackedWidget, QComboBox,
 )
 
+from src.rendering import lidar_presets
 from src.ui import icons
 from src.ui.hud import IconButton
 from src.ui.ui_theme import (
@@ -617,8 +618,8 @@ class DatasetSettingsDialog(QDialog):
             ("segmentation", "Сегментация", "палитра классов",
              [self._section_segmentation()]),
             ("lidar", "Лидар", "сенсор, развёртка, вывод",
-             [self._section_lidar_sensor(), self._section_lidar_pattern(),
-              self._section_lidar_output()]),
+             [self._section_lidar_model(), self._section_lidar_sensor(),
+              self._section_lidar_pattern(), self._section_lidar_output()]),
         ]
 
         for index, (key, title, subtitle, sections) in enumerate(pages):
@@ -635,6 +636,11 @@ class DatasetSettingsDialog(QDialog):
         nav.addStretch(1)
         self._nav_subtitles = {k: b._subtitle
                                for k, b in self._nav_buttons.items()}
+
+        # Подпись «отличается от паспорта» должна следить за каждым полем
+        # лидара. Подключаем здесь, когда построены все четыре его раздела.
+        for spin in self._lidar_widgets().values():
+            spin.valueChanged.connect(self._refresh_lidar_passport)
         self.grp_nav.button(0).setChecked(True)
 
         row.addWidget(nav_holder, 0)
@@ -1100,13 +1106,62 @@ class DatasetSettingsDialog(QDialog):
         return sec
 
     # -- Лидар ----------------------------------------------------------
+    def _section_lidar_model(self):
+        sec = _Section(
+            "Лидар · модель сенсора",
+            "Паспорта реальных лидаров: развёртка, частоты, дальность, шум и "
+            "длительность кадра — по документации производителей. Выбор "
+            "пресета переписывает поля ниже; систему координат файла, цвет и "
+            "формат ply он не трогает. Поля можно и дальше крутить — пресет "
+            "остаётся, а ниже видно, чем настройки отличаются от паспорта.",
+        )
+        lid = self.config["lidar"]
+
+        self.cmb_lid_preset = QComboBox()
+        self.cmb_lid_preset.setFixedHeight(30)
+        self.cmb_lid_preset.setCursor(Qt.CursorShape.PointingHandCursor)
+        for name in lidar_presets.preset_names():
+            self.cmb_lid_preset.addItem(lidar_presets.preset_title(name), name)
+        index = self.cmb_lid_preset.findData(
+            lid.get("preset", lidar_presets.CUSTOM))
+        self.cmb_lid_preset.setCurrentIndex(max(0, index))
+        self.cmb_lid_preset.currentIndexChanged.connect(self._on_lidar_preset)
+        sec.add(self.cmb_lid_preset)
+
+        self.lbl_lid_passport = _hint("")
+        sec.add(self.lbl_lid_passport)
+        self.lbl_lid_diff = _label("", size=12, color=COLOR_WARN, wrap=True)
+        sec.add(self.lbl_lid_diff)
+
+        self.btn_lid_reapply = _button("Вернуть паспортные значения",
+                                       icon="rotate_ccw")
+        self.btn_lid_reapply.clicked.connect(
+            lambda: self._apply_lidar_preset(self._lidar_preset()))
+        sec.add(self.btn_lid_reapply)
+
+        self.spn_lid_mount = _spin((-180.0, 180.0), lid["mount_pitch_deg"],
+                                   5.0, decimals=1, suffix="°", width=88)
+        sec.add_field(
+            "Установка",
+            "Угол места, под которым сенсор видит ось камеры: сенсор "
+            "наклонён вперёд вокруг оси «вправо» камеры и дальше ходит "
+            "вместе с ней. 0° — ось вращения смотрит вверх камеры, 90° — "
+            "купол вдоль взгляда, как у лидара, подвешенного куполом к "
+            "кузову: зенит в центре кадра, на кузов ложится больше всего "
+            "точек, зато кольца у зенита реже (у JT128 1.1–1.7°). 45° — "
+            "кадр в середине купола: точек меньше, ряды ровнее. 180° — "
+            "вверх ногами. Robin смотрит вперёд, но его обзор смещён вниз "
+            "(+15…−55°), поэтому у пресета −20°.",
+            self.spn_lid_mount,
+        )
+        return sec
+
     def _section_lidar_sensor(self):
         sec = _Section(
             "Лидар · сенсор",
             "Виртуальный 3D-лидар стоит В КАМЕРЕ и наклоняется вместе с ней, "
-            "но поле зрения у него СВОЁ — по умолчанию 360°×90°, как у "
-            "Unitree 4D LiDAR L2. Он видит и то, что позади камеры, и бьёт "
-            "лучом во всю видимую геометрию сцены: груз, кузов, насыпь, "
+            "но поле зрения у него СВОЁ: он видит и то, что позади камеры, и "
+            "бьёт лучом во всю видимую геометрию сцены — груз, кузов, насыпь, "
             "ткань, подложку, окружение. Промах (небо) возврата не даёт.",
         )
         lid = self.config["lidar"]
@@ -1114,6 +1169,37 @@ class DatasetSettingsDialog(QDialog):
         self.lbl_lidar_backend = _label("", size=12, color=COLOR_TEXT_MUTED,
                                         mono=True, wrap=True)
         sec.add(self.lbl_lidar_backend)
+
+        self.grp_lid_budget = QButtonGroup(self)
+        self.rb_lid_time = _radio("Кадр сенсора (время развёртки)",
+                                  lid["budget"] == "time")
+        self.rb_lid_points = _radio("Заданное число точек",
+                                    lid["budget"] != "time")
+        for btn in (self.rb_lid_time, self.rb_lid_points):
+            self.grp_lid_budget.addButton(btn)
+            btn.toggled.connect(self._sync_enabled)
+        sec.add_option(self.rb_lid_time,
+                       "Отработать ровно столько секунд развёртки и отдать "
+                       "все возвраты, что получились, — так выглядит кадр "
+                       "живого сенсора: у JT128 за 0.1 с не бывает больше "
+                       "115 200 точек. Пресеты ставят этот режим.")
+        sec.add_option(self.rb_lid_points,
+                       "Набрать случайное число ВОЗВРАТОВ из диапазона, "
+                       "досылая лучи, пока облако не наберётся, — накопление "
+                       "со статичного сенсора. Кольцевые сенсоры при этом "
+                       "повторяют кадр за кадром.")
+
+        self.spn_lid_time = _spin((0.001, 120.0), lid["scan_time_s"], 0.1,
+                                  decimals=3, suffix=" с", width=88)
+        self.spn_lid_time.valueChanged.connect(self._update_summary)
+        sec.add_field(
+            "Время развёртки",
+            "Один кадр — 1/частоту: 0.1 с у JT128, Airy и Robin на 10 Гц. "
+            "Больше — накопление нескольких кадров. У L2 кадра в этом смысле "
+            "нет: за 1 с меридианы ложатся через ~0.83° на горизонте, за "
+            "10 с — через 0.08°.",
+            self.spn_lid_time,
+        )
 
         self.spn_lid_min = _int_spin((1000, 20000000), lid["points_min"],
                                      width=94)
@@ -1141,7 +1227,8 @@ class DatasetSettingsDialog(QDialog):
             "Точность дальности",
             "Паспортный разброс дальномера, ±. Считается ТРЕМЯ сигмами "
             "гауссова шума: почти все возвраты укладываются в указанное "
-            "значение, единицы — чуть дальше, как в жизни.",
+            "значение, единицы — чуть дальше, как в жизни. Паспортное "
+            "«1 см @1σ» здесь — 30 мм.",
             self.spn_lid_acc,
         )
 
@@ -1152,20 +1239,19 @@ class DatasetSettingsDialog(QDialog):
         sec.add_field(
             "Обзор по азимуту",
             "360° — сенсор кругового обзора: в облако попадает и то, что "
-            "камера не видит. Меньше 360° делает из него секторный лидар, "
-            "смотрящий вдоль оси камеры. Только для развёртки «Вращение»: "
-            "розетка — конусный сенсор, её ширину задаёт обзор по вертикали.",
+            "камера не видит. Меньше — секторный лидар (вырезка по азимуту, "
+            "как Azimuth FOV у HESAI). У розетки и растра не применяется: "
+            "их ширину задаёт сама развёртка.",
             self.spn_lid_fov_h,
         )
         sec.add_field(
             "Обзор по вертикали",
-            "Полная высота полосы обзора вокруг направления взгляда камеры; "
-            "у розетки — полный раствор её конуса. У паспортного L2 это 90°, "
-            "а 96° — это тот же обзор плюс 6° режима отрицательных углов, "
-            "не 96° вверх и 96° вниз. Больше 180° тоже можно: луч тогда "
-            "переваливает через полюс (угол места физически не бывает "
-            "больше 90°), 180° — уже полный круговой охват, 360° у розетки — "
-            "полная сфера.",
+            "У зеркала (L2) — угол места от горизонта до зенита: 90° в "
+            "обычном режиме, 96° в режиме NEGA (до −6°), 180° — полная "
+            "сфера. У конуса — полная высота полосы вокруг горизонта "
+            "сенсора, у розетки — раствор конуса (360° — полная сфера), у "
+            "равномерного многолучевого — разлёт каналов. У таблиц JT128, "
+            "Airy и Robin углы свои.",
             self.spn_lid_fov_v,
         )
 
@@ -1191,32 +1277,80 @@ class DatasetSettingsDialog(QDialog):
         lid = self.config["lidar"]
 
         self.grp_lid_pattern = QButtonGroup(self)
-        self.rb_lid_rosette = _radio("Розетка", lid["pattern"] != "spin")
-        self.rb_lid_spin = _radio("Вращение (как у L2)",
-                                  lid["pattern"] == "spin")
-        for btn in (self.rb_lid_rosette, self.rb_lid_spin):
+        self.rb_lid_pattern = {}
+        specs = [
+            ("mirror", "Зеркало (Unitree L2)",
+             "Зеркало ведёт луч по большому кругу через зенит (216 Гц), "
+             "голова медленно поворачивает его плоскость (5.55 Гц). Меридианы "
+             "сходятся в зенит — плотность растёт к нему как 1/cos угла "
+             "места; узор не повторяется."),
+            ("multibeam", "Многолучевой (кольца)",
+             "Каналы с фиксированными углами места на вращающейся голове: "
+             "облако — кольца. Углы из таблицы паспорта (JT128, Airy) или "
+             "равномерно. Шаг по азимуту следует из частот: отсчёты / "
+             "(кадров × каналов)."),
+            ("raster", "Растр полосами (Robin W1G)",
+             "Направленный сенсор: линейка каналов отражается от "
+             "многогранника, и каждая грань кладёт свою изогнутую полосу "
+             "линий — четыре полосы по 48 линий одна под другой."),
+            ("rosette", "Розетка (Livox)",
+             "Два встречно вращающихся клина рисуют окружности, "
+             "стягивающиеся к оси сенсора — точки гуще всего там, куда он "
+             "смотрит. Сенсор конусный, кругового обзора не даёт."),
+            ("spin", "Вращение + конус",
+             "Голова крутится вокруг оси сенсора, быстрый элемент гоняет луч "
+             "по конусу вокруг её направления. Раньше подавалась как "
+             "механика L2, но руководство L2 описывает зеркало — оставлена "
+             "для старых конфигов и как отдельная схема."),
+        ]
+        for key, title, hint in specs:
+            btn = _radio(title, lid["pattern"] == key)
             self.grp_lid_pattern.addButton(btn)
-            btn.toggled.connect(self._sync_enabled)
-        sec.add_option(self.rb_lid_rosette,
-                       "Схема Livox: два встречно вращающихся клина рисуют "
-                       "окружности, стягивающиеся к оси взгляда — точки "
-                       "гуще всего там, куда смотрит камера. Сенсор "
-                       "конусный, кругового обзора не даёт.")
-        sec.add_option(self.rb_lid_spin,
-                       "Паспортная механика L2: голова крутится вокруг оси "
-                       "«вверх» камеры на 5.55 Гц, а быстрый элемент гоняет "
-                       "луч по конусу на 216 Гц — 38.9 окружности на "
-                       "оборот, через 9.25° по азимуту. Единственная "
-                       "развёртка, дающая круговой обзор 360°×90°.")
+            btn.toggled.connect(self._on_lidar_pattern_changed)
+            self.rb_lid_pattern[key] = btn
+            sec.add_option(btn, hint)
+        # Старые имена: на них завязан остальной код диалога.
+        self.rb_lid_rosette = self.rb_lid_pattern["rosette"]
+        self.rb_lid_spin = self.rb_lid_pattern["spin"]
+
+        self.cmb_lid_layout = QComboBox()
+        self.cmb_lid_layout.setFixedHeight(30)
+        self.cmb_lid_layout.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._fill_lidar_layouts(lid["pattern"], lid["layout"])
+        self.cmb_lid_layout.currentIndexChanged.connect(
+            self._on_lidar_layout_changed)
+        wrap = QVBoxLayout()
+        wrap.setSpacing(2)
+        wrap.addWidget(_label("Раскладка лучей"))
+        wrap.addWidget(self.cmb_lid_layout)
+        wrap.addWidget(_hint(
+            "Для многолучевого — таблица каналов из паспорта или равномерная "
+            "сетка по полям ниже; растр пока один — полосы Robin W1G."))
+        sec.add(wrap)
+
+        self.spn_lid_channels = _int_spin((1, 512), lid["channels"], width=88)
+        self.spn_lid_elev_min = _spin((-90.0, 90.0), lid["elev_min_deg"], 1.0,
+                                      decimals=1, suffix="°", width=88)
+        sec.add_field(
+            "Каналов",
+            "Только для равномерной раскладки: столько колец, разложенных "
+            "через равные углы от нижнего угла места на «обзор по вертикали».",
+            self.spn_lid_channels,
+        )
+        sec.add_field(
+            "Нижний угол места",
+            "Угол места самого нижнего канала равномерной раскладки. "
+            "−15° и 30° обзора — классический 16-канальник ±15°.",
+            self.spn_lid_elev_min,
+        )
 
         self.spn_lid_bias = _spin((0.05, 8.0), lid["center_bias"], 0.05,
                                   decimals=2, width=88)
         sec.add_field(
             "Сгущение к центру",
-            "Развёртка — розетка из окружностей (как у Livox и Unitree L2): "
-            "самые мелкие ложатся на ось камеры, поэтому в центре кадра "
-            "точек и так гуще всего. 1.00 — честная физика розетки, больше "
-            "единицы дополнительно стягивает точки к оси, меньше — "
+            "Розетка: самые мелкие окружности ложатся на ось сенсора, поэтому "
+            "в центре точек и так гуще всего. 1.00 — честная физика розетки, "
+            "больше единицы дополнительно стягивает точки к оси, меньше — "
             "растаскивает к краю.",
             self.spn_lid_bias,
         )
@@ -1249,22 +1383,26 @@ class DatasetSettingsDialog(QDialog):
         self.spn_lid_rate.setSingleStep(1000)
         self.spn_lid_rate.setGroupSeparatorShown(True)
         sec.add_field(
-            "Оборотов в секунду",
-            "Горизонтальная развёртка. У L2 — 5.55 Гц.",
+            "Оборотов / кадров в секунду",
+            "Голова L2 — 5.55 Гц. У кольцевых и растровых — частота кадров: "
+            "10 Гц, на 20 Гц при тех же отсчётах шаг по азимуту вдвое "
+            "крупнее (у JT128 0.4° → 0.8°).",
             self.spn_lid_spin_hz,
         )
         sec.add_field(
             "Вертикальная развёртка",
-            "У L2 — 216 Гц, то есть 38.9 взмаха на оборот. Отношение "
-            "НЕЦЕЛОЕ, поэтому каждый следующий оборот кладёт взмахи в "
-            "промежутки предыдущего и развёртка не замыкается; круглое "
-            "отношение диалог сам чуть сдвигает.",
+            "Зеркало и конус: взмахов в секунду, у L2 — 216 Гц, то есть 38.9 "
+            "взмаха на оборот головы. Отношение НЕЦЕЛОЕ, поэтому каждый "
+            "следующий оборот кладёт взмахи в промежутки предыдущего; "
+            "круглое отношение диалог сам чуть сдвигает.",
             self.spn_lid_vert_hz,
         )
         sec.add_field(
             "Отсчётов в секунду",
-            "Частота дальномера: у L2 128 000 (эффективных 64 000). Вместе "
-            "с частотами развёртки задаёт шаг точек по траектории.",
+            "Частота дальномера по паспорту: L2 — 128 000 (полезных ~64 000, "
+            "остальное приходится на основание), JT128 — 1 152 000, Airy — "
+            "856 320, Robin — 1 280 000. Вместе с частотой задаёт шаг точек "
+            "и время каждой из них.",
             self.spn_lid_rate,
         )
         return sec
@@ -1280,9 +1418,9 @@ class DatasetSettingsDialog(QDialog):
                                  decimals=3, suffix="°", width=88)
         sec.add_field(
             "Дрожание луча",
-            "Угловая неровность развёртки: люфт привода и дрожание клиньев. "
-            "Без неё траектория идеально гладкая, и сеть выучивает саму "
-            "развёртку вместо формы груза.",
+            "Угловая неровность развёртки: люфт привода, дрожание клиньев, "
+            "погрешность энкодера. Без неё траектория идеально гладкая, и "
+            "сеть выучивает саму развёртку вместо формы груза.",
             self.spn_lid_jit,
         )
 
@@ -1296,18 +1434,38 @@ class DatasetSettingsDialog(QDialog):
             self.spn_lid_drop,
         )
 
+        self.spn_lid_sys = _spin((0.0, 500.0), lid["bias_mm"], 1.0,
+                                 decimals=1, suffix=" мм", width=88)
+        sec.add_field(
+            "Систематика дальности",
+            "Паспортная «точность ±X» — смещение, постоянное в пределах "
+            "кадра: у многоканальных сенсоров своё у каждого кольца (кольца "
+            "чуть разъезжаются по дальности), у остальных одно на кадр. "
+            "Тоже три сигмы; у Robin ±2 см.",
+            self.spn_lid_sys,
+        )
+
         self.grp_lid_frame = QButtonGroup(self)
         self.rb_lid_sensor = _radio("Система сенсора",
-                                    lid["frame"] != "world")
+                                    lid["frame"] == "sensor")
+        self.rb_lid_native = _radio("Оси производителя",
+                                    lid["frame"] == "native")
         self.rb_lid_world = _radio("Мировая система",
                                    lid["frame"] == "world")
-        for btn in (self.rb_lid_sensor, self.rb_lid_world):
+        for btn in (self.rb_lid_sensor, self.rb_lid_native,
+                    self.rb_lid_world):
             self.grp_lid_frame.addButton(btn)
         sec.add_option(self.rb_lid_sensor,
                        "Координаты относительно сенсора (x — вправо, y — "
-                       "вперёд, z — вверх), как отдаёт настоящий лидар. Поза "
-                       "камеры пишется в json, поэтому облако всегда можно "
-                       "перевести в мир.")
+                       "вперёд, нулевой азимут, z — вверх, ось вращения). "
+                       "Поза сенсора пишется в json, поэтому облако всегда "
+                       "можно перевести в мир.")
+        sec.add_option(self.rb_lid_native,
+                       "Те же точки в осях драйвера выбранного сенсора: L2 и "
+                       "Airy — x вперёд, y влево; JT128 — x вправо, y вперёд; "
+                       "Robin — x вверх, y вправо, z вперёд. Облако ложится "
+                       "на живую запись без перестановок. У своего сенсора — "
+                       "как система сенсора.")
         sec.add_option(self.rb_lid_world,
                        "Координаты сразу в мировой системе сцены: удобно "
                        "сравнивать облако с исходной геометрией и считать "
@@ -1315,25 +1473,25 @@ class DatasetSettingsDialog(QDialog):
 
         self.chk_lid_traj = _check("Точки строго по траектории",
                                    lid.get("trajectory", False))
+        self.chk_lid_traj.toggled.connect(self._refresh_lidar_passport)
         sec.add_option(self.chk_lid_traj,
-                       "Развёртка — это ОДНА кривая на сфере. Если идти по "
-                       "ней подряд, точки ложатся ниткой: на паспортных "
-                       "частотах L2 шаг вдоль траектории 0.44°, а соседние "
-                       "её проходы отстоят на 0.20° — глаз читает это как "
-                       "пересекающиеся линии сканирования, которых на живых "
-                       "снимках нет (там миллион точек копится секундами, "
-                       "платформа дрожит, фаза уходит, и от кривой остаётся "
-                       "только плотность). По умолчанию фазы развёртки "
-                       "случайны: распределение углов то же самое, ниток "
-                       "нет. Включайте, только чтобы посмотреть на сам "
-                       "узор.")
+                       "Зеркало, конус, розетка: идти по кривой развёртки "
+                       "подряд, с настоящими частотами — видно линии "
+                       "сканирования. Без галочки фазы случайны: та же "
+                       "плотность, но без ниток, как у облака, копившегося "
+                       "минутами на дрожащей платформе. Кольца и растр: "
+                       "выстрел привязан к углу, и кадры повторяются точка "
+                       "в точку (HESAI по умолчанию); без галочки выстрел по "
+                       "времени, и сетка азимутов от кадра к кадру "
+                       "сдвигается (RoboSense).")
 
         self.chk_lid_color = _check("Цвет классов в точках",
                                     lid.get("color", True))
         sec.add_option(self.chk_lid_color,
                        "Каждая точка получает rgb класса из палитры "
                        "сегментации — облако открывается глазами в любом "
-                       "вьюере. Числовая метка класса пишется всегда.")
+                       "вьюере. Числовая метка класса пишется всегда, номер "
+                       "кольца (ring) — у многолучевых и растровых.")
         self.chk_lid_binary = _check("Двоичный ply",
                                      lid.get("binary", True))
         sec.add_option(self.chk_lid_binary,
@@ -1341,6 +1499,150 @@ class DatasetSettingsDialog(QDialog):
                        "запись. Снимайте галочку только чтобы заглянуть в "
                        "файл глазами.")
         return sec
+
+    # -- Лидар: пресеты -------------------------------------------------
+    def _lidar_preset(self):
+        return self.cmb_lid_preset.currentData() or lidar_presets.CUSTOM
+
+    def _lidar_pattern(self):
+        for key, btn in self.rb_lid_pattern.items():
+            if btn.isChecked():
+                return key
+        return "spin"
+
+    def _fill_lidar_layouts(self, pattern, current):
+        """Список раскладок — только тех, что подходят развёртке."""
+        combo = self.cmb_lid_layout
+        combo.blockSignals(True)
+        combo.clear()
+        names = lidar_presets.layouts_for(pattern)
+        for name in names:
+            combo.addItem(lidar_presets.LAYOUTS[name]["title"], name)
+        if not names:
+            combo.addItem("— у этой развёртки каналов нет", "uniform")
+        index = combo.findData(current)
+        combo.setCurrentIndex(max(0, index))
+        combo.setEnabled(bool(names))
+        combo.blockSignals(False)
+
+    def _lidar_widgets(self):
+        """Ключ настроек -> спинбокс; остальное (развёртка, раскладка,
+        режим, траектория) ставится отдельно."""
+        return {
+            "accuracy_mm": self.spn_lid_acc,
+            "bias_mm": self.spn_lid_sys,
+            "fov_h_deg": self.spn_lid_fov_h,
+            "fov_v_deg": self.spn_lid_fov_v,
+            "min_range_m": self.spn_lid_rmin,
+            "max_range_m": self.spn_lid_rmax,
+            "spin_hz": self.spn_lid_spin_hz,
+            "vertical_hz": self.spn_lid_vert_hz,
+            "point_rate": self.spn_lid_rate,
+            "jitter_deg": self.spn_lid_jit,
+            "dropout_pct": self.spn_lid_drop,
+            "scan_time_s": self.spn_lid_time,
+            "mount_pitch_deg": self.spn_lid_mount,
+            "channels": self.spn_lid_channels,
+            "elev_min_deg": self.spn_lid_elev_min,
+            "center_bias": self.spn_lid_bias,
+            "beams_per_circle": self.spn_lid_circle,
+            "circle_ratio": self.spn_lid_ratio,
+        }
+
+    def _apply_lidar_preset(self, name):
+        """Разложить паспорт по полям. Сигналы полей глушатся, иначе каждое
+        поле по пути успело бы пересчитать подписи и сбросить пресет."""
+        values = lidar_presets.preset_settings(name)
+        if not values:
+            return
+        widgets = self._lidar_widgets()
+        touched = list(widgets.values()) + list(self.rb_lid_pattern.values()) \
+            + [self.rb_lid_time, self.rb_lid_points, self.chk_lid_traj,
+               self.cmb_lid_layout]
+        for widget in touched:
+            widget.blockSignals(True)
+        try:
+            for key, value in values.items():
+                spin = widgets.get(key)
+                if spin is None:
+                    continue
+                spin.setValue(int(value) if isinstance(spin, QSpinBox)
+                              else float(value))
+            pattern = values.get("pattern", self._lidar_pattern())
+            self.rb_lid_pattern[pattern].setChecked(True)
+            self._fill_lidar_layouts(pattern, values.get("layout", "uniform"))
+            if "budget" in values:
+                (self.rb_lid_time if values["budget"] == "time"
+                 else self.rb_lid_points).setChecked(True)
+            if "trajectory" in values:
+                self.chk_lid_traj.setChecked(bool(values["trajectory"]))
+        finally:
+            for widget in touched:
+                widget.blockSignals(False)
+        self._sync_enabled()
+
+    def _on_lidar_preset(self, _index=None):
+        if not self._ready:
+            return
+        name = self._lidar_preset()
+        if name != lidar_presets.CUSTOM:
+            self._apply_lidar_preset(name)
+        self._sync_enabled()
+
+    def _on_lidar_pattern_changed(self, checked=True):
+        # toggled приходит дважды — от гаснущей кнопки и от зажжённой;
+        # работать есть смысл один раз.
+        if not checked or not self._ready:
+            return
+        pattern = self._lidar_pattern()
+        self._fill_lidar_layouts(pattern, self.cmb_lid_layout.currentData())
+        self._drop_preset_if_other_sensor()
+        self._sync_enabled()
+
+    def _on_lidar_layout_changed(self, _index=None):
+        if not self._ready:
+            return
+        self._drop_preset_if_other_sensor()
+        self._sync_enabled()
+
+    def _drop_preset_if_other_sensor(self):
+        """Другая развёртка или раскладка — это уже ДРУГОЙ сенсор, а не
+        пресет с подкрученным шумом: пресет сбрасывается в «свой»."""
+        values = lidar_presets.preset_settings(self._lidar_preset())
+        if not values:
+            return
+        if (values.get("pattern") != self._lidar_pattern()
+                or values.get("layout", "uniform")
+                != (self.cmb_lid_layout.currentData() or "uniform")):
+            self.cmb_lid_preset.blockSignals(True)
+            self.cmb_lid_preset.setCurrentIndex(
+                max(0, self.cmb_lid_preset.findData(lidar_presets.CUSTOM)))
+            self.cmb_lid_preset.blockSignals(False)
+
+    def _refresh_lidar_passport(self, *_):
+        if not self._ready or not hasattr(self, "lbl_lid_passport"):
+            return
+        name = self._lidar_preset()
+        spec = lidar_presets.PRESETS.get(name)
+        if spec is None:
+            self.lbl_lid_passport.setText(
+                "Все поля — вручную. Чтобы начать от реального сенсора, "
+                "выберите пресет: он разложит по полям его паспорт, а "
+                "развёртку и раскладку лучей возьмёт из документации.")
+            self.lbl_lid_diff.setText("")
+            self.btn_lid_reapply.setVisible(False)
+            self._sync_nav()
+            return
+        self.lbl_lid_passport.setText(spec["summary"])
+        lid = self._collect(validate=False)["lidar"]
+        lid["preset"] = name
+        changed = lidar_presets.preset_diff(lid)
+        self.btn_lid_reapply.setVisible(bool(changed))
+        self.lbl_lid_diff.setText(
+            "Отличается от паспорта: " + ", ".join(
+                lidar_presets.SETTING_LABELS[k] for k in changed)
+            if changed else "")
+        self._sync_nav()
 
     # ------------------------------------------------------------------
     # Реакция на изменения
@@ -1384,31 +1686,48 @@ class DatasetSettingsDialog(QDialog):
         for swatch in self._swatches.values():
             swatch.setEnabled(seg_on)
 
-        for widget in (self.spn_lid_min, self.spn_lid_max, self.spn_lid_acc,
-                       self.spn_lid_fov_v,
+        for widget in (self.cmb_lid_preset, self.spn_lid_mount,
+                       self.btn_lid_reapply, self.rb_lid_time,
+                       self.rb_lid_points, self.spn_lid_acc,
                        self.spn_lid_rmin, self.spn_lid_rmax,
-                       self.spn_lid_jit, self.spn_lid_drop,
-                       self.rb_lid_rosette, self.rb_lid_spin,
-                       self.rb_lid_sensor, self.rb_lid_world,
-                       self.chk_lid_traj, self.chk_lid_color,
-                       self.chk_lid_binary):
+                       self.spn_lid_jit, self.spn_lid_drop, self.spn_lid_sys,
+                       self.spn_lid_rate, *self.rb_lid_pattern.values(),
+                       self.rb_lid_sensor, self.rb_lid_native,
+                       self.rb_lid_world, self.chk_lid_traj,
+                       self.chk_lid_color, self.chk_lid_binary):
             widget.setEnabled(lidar_on)
         # Параметры развёртки принадлежат разным механикам: клинья розетке,
-        # частоты вращению. Гасим то, что сейчас ни на что не влияет.
-        rosette_on = lidar_on and self.rb_lid_rosette.isChecked()
-        for widget in (self.spn_lid_bias, self.spn_lid_circle,
-                       self.spn_lid_ratio):
-            widget.setEnabled(rosette_on)
-        # Обзор по азимуту осмыслен только у вращающейся головы: у розетки
-        # это конус вокруг оси камеры, и «360° по кругу» для неё пустой звук.
-        spin_on = lidar_on and self.rb_lid_spin.isChecked()
-        for widget in (self.spn_lid_spin_hz, self.spn_lid_vert_hz,
-                       self.spn_lid_rate, self.spn_lid_fov_h):
-            widget.setEnabled(spin_on)
+        # взмахи зеркалу и конусу, каналы равномерной раскладке. Гасим то,
+        # что сейчас ни на что не влияет.
+        pattern = self._lidar_pattern()
+        layout = self.cmb_lid_layout.currentData() or "uniform"
+        uniform_rings = pattern == "multibeam" and layout == "uniform"
+        by_time = self.rb_lid_time.isChecked()
+        relevant = {
+            self.spn_lid_time: by_time,
+            self.spn_lid_min: not by_time,
+            self.spn_lid_max: not by_time,
+            # Обзор по азимуту осмыслен только у вращающейся головы: у
+            # розетки это конус вокруг оси, у растра ширина — от полос.
+            self.spn_lid_fov_h: pattern in ("spin", "mirror", "multibeam"),
+            self.spn_lid_fov_v: (pattern in ("rosette", "spin", "mirror")
+                                 or uniform_rings),
+            self.cmb_lid_layout: pattern in ("multibeam", "raster"),
+            self.spn_lid_channels: uniform_rings,
+            self.spn_lid_elev_min: uniform_rings,
+            self.spn_lid_bias: pattern == "rosette",
+            self.spn_lid_circle: pattern == "rosette",
+            self.spn_lid_ratio: pattern == "rosette",
+            self.spn_lid_spin_hz: pattern != "rosette",
+            self.spn_lid_vert_hz: pattern in ("spin", "mirror"),
+        }
+        for widget, on in relevant.items():
+            widget.setEnabled(lidar_on and on)
         if lidar_on:
             self._refresh_lidar_backend()
         else:
             self.lbl_lidar_backend.setText("")
+        self._refresh_lidar_passport()
 
         variants_on = self.rb_cam_variants.isChecked()
         for box in self.chk_var.values():
@@ -1459,8 +1778,16 @@ class DatasetSettingsDialog(QDialog):
             btn = self._nav_buttons.get(key)
             if btn is None:
                 continue
-            btn.set_subtitle(self._nav_subtitles[key] if on
-                             else "выход выключен")
+            text = self._nav_subtitles[key] if on else "выход выключен"
+            if key == "lidar" and on:
+                # Какой сенсор снимает и сколько — видно прямо из списка.
+                text = lidar_presets.preset_short(self._lidar_preset())
+                if self.rb_lid_time.isChecked():
+                    text += f" · {self.spn_lid_time.value():g} с"
+                else:
+                    text += (f" · {self.spn_lid_min.value() // 1000}–"
+                             f"{self.spn_lid_max.value() // 1000} тыс. точек")
+            btn.set_subtitle(text)
 
     def _refresh_lidar_backend(self):
         """Чем будем трассировать. Считается ЛЕНИВО и один раз.
@@ -1669,11 +1996,18 @@ class DatasetSettingsDialog(QDialog):
                             for k, s in self._swatches.items()},
             },
             "lidar": {
+                "preset": self._lidar_preset(),
+                "budget": "time" if self.rb_lid_time.isChecked() else "points",
+                "scan_time_s": float(self.spn_lid_time.value()),
                 "points_min": int(self.spn_lid_min.value()),
                 "points_max": int(self.spn_lid_max.value()),
                 "accuracy_mm": float(self.spn_lid_acc.value()),
-                "pattern": ("spin" if self.rb_lid_spin.isChecked()
-                            else "rosette"),
+                "bias_mm": float(self.spn_lid_sys.value()),
+                "pattern": self._lidar_pattern(),
+                "layout": self.cmb_lid_layout.currentData() or "uniform",
+                "channels": int(self.spn_lid_channels.value()),
+                "elev_min_deg": float(self.spn_lid_elev_min.value()),
+                "mount_pitch_deg": float(self.spn_lid_mount.value()),
                 "fov_h_deg": float(self.spn_lid_fov_h.value()),
                 "fov_v_deg": float(self.spn_lid_fov_v.value()),
                 "spin_hz": float(self.spn_lid_spin_hz.value()),
@@ -1687,6 +2021,7 @@ class DatasetSettingsDialog(QDialog):
                 "beams_per_circle": float(self.spn_lid_circle.value()),
                 "circle_ratio": float(self.spn_lid_ratio.value()),
                 "frame": ("world" if self.rb_lid_world.isChecked()
+                          else "native" if self.rb_lid_native.isChecked()
                           else "sensor"),
                 "trajectory": self.chk_lid_traj.isChecked(),
                 "binary": self.chk_lid_binary.isChecked(),

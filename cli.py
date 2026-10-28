@@ -117,7 +117,25 @@ def do_list():
     print("\nРежимы датасета (--mode):")
     for name, flags in DATASET_MODES.items():
         print(f"  {name:<22} {flags}")
+
+    from src.rendering import lidar_presets
+    print("\nЛидар (--lidar <пресет>, облако .ply рядом с кадром):")
+    print(f"  {'config':<22} раздел lidar из config/dataset.json (как в UI)")
+    for name in lidar_presets.PRESET_ORDER[1:]:
+        print(f"  {name:<22} {lidar_presets.preset_title(name)}")
     print()
+
+
+def lidar_settings_for(choice):
+    """Настройки лидара для --lidar: пресет поверх конфига UI или сам
+    конфиг. Вывод (система координат, цвет, двоичный ply) берётся из
+    конфига — пресет описывает сенсор, а не формат файла."""
+    from src.rendering import lidar_presets
+    from src.ui import dataset_config
+    base = dict(dataset_config.load().get("lidar") or {})
+    if choice == "config":
+        return base
+    return lidar_presets.apply_preset(base, choice)
 
 
 # ----------------------------------------------------------------------
@@ -548,6 +566,18 @@ def run(args):
             return 2
         log(f"пул моделей: {len(model_pool)}")
 
+    # Набор файлов: по-старому от режима, плюс облако лидара по --lidar.
+    from src.rendering.renderer_utils import RendererUtils
+    outputs = RendererUtils.resolve_outputs(None, mode["dataset_type"],
+                                            also_depth=True)
+    lidar_settings = None
+    if args.lidar:
+        lidar_settings = lidar_settings_for(args.lidar)
+        outputs = ({"lidar", "json"} if args.lidar_only
+                   else outputs | {"lidar"})
+        log(f"лидар: {lidar_settings.get('preset')} "
+            f"({lidar_settings.get('pattern')}), файлы: {sorted(outputs)}")
+
     app = build_app(args.graphics, (args.width, args.height))
     wait_ready(app)
 
@@ -708,6 +738,8 @@ def run(args):
         if fill_class == "empty":
             # final_model в сцене нет — save_single_render записал бы null.
             extra_meta["actual_volume"] = 0.0
+        if lidar_settings is not None:
+            extra_meta["lidar_settings"] = dict(lidar_settings)
 
         prefix = f"r{i:04d}_vol{target:07.2f}_cli"
         try:
@@ -722,6 +754,7 @@ def run(args):
                 also_depth=True,
                 cloth=mode["cloth"],
                 outputs=outputs,
+                lidar_settings=lidar_settings,
             )
         except Exception as exc:
             import traceback
@@ -821,7 +854,16 @@ def main():
     ap.add_argument("--width", type=int, default=1920)
     ap.add_argument("--height", type=int, default=1080)
     ap.add_argument("--seed", type=int, default=None)
+    from src.rendering.lidar_presets import PRESET_ORDER
+    ap.add_argument("--lidar", default=None,
+                    choices=["config"] + list(PRESET_ORDER[1:]),
+                    help="снимать облако точек .ply: пресет сенсора или "
+                         "'config' — раздел lidar из config/dataset.json")
+    ap.add_argument("--lidar-only", action="store_true",
+                    help="с --lidar: сохранять только облако и json")
     args = ap.parse_args()
+    if args.lidar_only and not args.lidar:
+        ap.error("--lidar-only требует --lidar")
 
     if args.list:
         do_list()

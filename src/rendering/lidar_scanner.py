@@ -12,17 +12,16 @@
 #
 # Поэтому здесь честная трассировка лучей по треугольникам сцены:
 #
-#   * развёртка — розетка Ризли (два встречно вращающихся клина), та самая
-#     «непериодическая» схема, которую используют Livox и Unitree: узор
-#     рисуется окружностями, самые мелкие из которых ложатся ровно на ось
-#     сенсора, поэтому плотность максимальна там, куда смотрит камера.
-#     Есть и вторая развёртка, «spin», — паспортная механика L2 (см.
-#     _beam_directions);
-#   * поле зрения у сенсора СВОЁ и с полем зрения камеры не связано: по
-#     умолчанию 360° x 90°, как у Unitree 4D LiDAR L2. Общая с камерой
-#     только ПОЗА — сенсор стоит В КАМЕРЕ и наклоняется вместе с ней, так
-#     что случайная поза кадра из датасета становится позой лидара, а
-#     облако при этом захватывает и то, что позади камеры;
+#   * развёртка — механика конкретного сенсора (lidar_patterns): розетка
+#     Livox, зеркало Unitree L2, кольца многолучевого лидара (HESAI JT128,
+#     RoboSense Airy), полосы растрового Seyond Robin W1G. Готовые паспорта
+#     этих сенсоров — в lidar_presets: таблицы каналов, частоты, дальность,
+#     шум, длительность кадра;
+#   * поле зрения у сенсора СВОЁ и с полем зрения камеры не связано. Общая
+#     с камерой только ПОЗА — сенсор стоит В КАМЕРЕ и наклоняется вместе с
+#     ней (плюс собственный наклон установки, mount_pitch_deg), так что
+#     случайная поза кадра из датасета становится позой лидара, а облако
+#     при этом захватывает и то, что позади камеры;
 #   * луч бьётся о ВСЮ ВИДИМУЮ геометрию сцены: груз, кузов, насыпь, ткань,
 #     подложку, строения — всё, обо что он мог бы удариться, а не только о
 #     то, что попало в кадр. Промах (небо) возврата не даёт — как и в
@@ -46,6 +45,9 @@ import time
 import weakref
 
 import numpy as np
+
+from src.rendering import lidar_presets as presets
+from src.rendering.lidar_patterns import PATTERNS, make_plan
 
 # ---------------------------------------------------------------------------
 # Классы точек. Порядок задаёт числовой id в .ply; "background" (0) остаётся
@@ -71,6 +73,11 @@ BATCH = 262144
 # камера смотрит в небо, попаданий не будет никогда — без потолка цикл
 # досылки крутился бы вечно.
 MAX_BEAM_FACTOR = 6.0
+
+# Потолок слотов развёртки при съёмке «по времени»: минута накопления L2 —
+# это 7.7 млн, двухминутная JT128 — 138 млн, дальше уже не датасет, а
+# зависание диалога.
+MAX_TIME_SAMPLES = 60_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -336,25 +343,34 @@ class _GeometryCache:
     десятки тысяч вызовов GeomVertexReader на кадр, то есть дороже самой
     трассировки. Кэш снимает эту цену со всех кадров, кроме первого.
 
-    Ключ узла — это ЧТО (счётчик правок вершинных буферов) плюс ГДЕ (мировая
-    трансформация). Счётчик правок (GeomVertexData.get_modified) в Panda
-    глобален и только растёт, поэтому пересобранный меш никогда не совпадёт
-    ключом со старым — даже если его подвесили в тот же узел, с тем же числом
-    вершин и в ту же позу. Именно так каждое наполнение и попадает в кэш
-    как новая геометрия.
+    Ключ узла — это КТО (адрес PandaNode), ЧТО (счётчик правок вершинных
+    буферов) плюс ГДЕ (мировая трансформация). Счётчик правок
+    (GeomVertexData.get_modified) в Panda глобален и только растёт, поэтому
+    пересобранный меш никогда не совпадёт ключом со старым — даже если его
+    подвесили в тот же узел, с тем же числом вершин и в ту же позу. Именно
+    так каждое наполнение и попадает в кэш как новая геометрия.
 
-    Адрес узла как идентичность не годится: NodePath.node() отдаёт временную
-    обёртку, id() которой меняется от вызова к вызову, а слабую ссылку
-    PandaNode не поддерживает вовсе. Стабилен NodePath.get_key() — он один и
-    тот же у всех NodePath, указывающих на один узел.
+    КТО — это node().this, адрес C++-узла: Python-обёртка у node() каждая
+    новая, а адрес один. NodePath.get_key() на эту роль НЕ годится, хотя
+    так и задумывалось раньше: ключ принадлежит NodePathComponent, а
+    компонент живёт, лишь пока на него смотрит хоть один NodePath. На
+    GeomNode'ы, найденные обходом find_all_matches, не смотрит никто, и
+    каждый обход раздаёт им НОВЫЕ ключи — кэш промахивался на каждой
+    съёмке, вершины перечитывались, BVH пересобирался. Повторное
+    использование адреса умершего узла безвредно: ЧТО и ГДЕ сверяются всё
+    равно, а при их совпадении совпадают и треугольники.
+
+    Запись живёт ровно один обход сцены: что в последнем обходе не
+    встретилось (удалённый груз, старая поза), выбрасывается в sweep().
+    Потолка по числу записей нет — кэш равен сцене. Узлов в ней не единицы:
+    у FAW J6 с ultra-окружением их 24, и прежний FIFO на 32 записи держался
+    на грани — чуть богаче окружение, и он вытеснял бы нужные узлы на
+    каждом кадре.
     """
 
-    # Узлов в сцене единицы; потолок нужен только чтобы кэш не рос вечно на
-    # длинном прогоне, где каждое наполнение приносит новый меш груза.
-    MAX_ENTRIES = 32
-
     def __init__(self):
-        self._entries = {}
+        self._entries = {}   # записи прошлого обхода
+        self._seen = {}      # записи текущего обхода
 
     @staticmethod
     def _key(gnp):
@@ -371,25 +387,26 @@ class _GeometryCache:
             shape.append((vdata.get_num_rows(),
                           vdata.get_modified().get_seq(),
                           geom.get_modified().get_seq()))
-        return (rows, tuple(shape))
+        return (gnode.this, rows, tuple(shape))
 
     def get(self, node_path):
         """(ключ, (V, F) | None). Ключ уходит в подпись сцены — по ней
         решается, пересобирать ли BVH."""
-        ident = node_path.get_key()
         key = self._key(node_path)
-        cached = self._entries.get(ident)
-        if cached is not None and cached[0] == key:
-            return key, cached[1]
-        data = _geom_triangles(node_path)
-        if len(self._entries) >= self.MAX_ENTRIES:
-            # FIFO: словарь помнит порядок вставки, старейшая запись — первая.
-            self._entries.pop(next(iter(self._entries)), None)
-        self._entries[ident] = (key, data)
+        if key in self._entries:
+            data = self._entries[key]
+        else:
+            data = _geom_triangles(node_path)
+        self._seen[key] = data
         return key, data
+
+    def sweep(self):
+        """Конец обхода: оставить в кэше только встреченные в нём узлы."""
+        self._entries, self._seen = self._seen, {}
 
     def clear(self):
         self._entries.clear()
+        self._seen.clear()
 
 
 def _class_map(app):
@@ -398,6 +415,10 @@ def _class_map(app):
     Источник правды один: SegmentationRenderer._resolve_seg_nodes. Иначе
     метки в облаке точек и цвета в маске разъехались бы при любой правке
     состава сцены.
+
+    get_key() здесь, в отличие от кэша геометрии, надёжен: эти NodePath
+    держит само приложение (final_model, loaded_models, ...), их компоненты
+    живы, и обход от render приходит именно в них, с теми же ключами.
     """
     items = []
     seg = getattr(app, "segmentation_renderer", None)
@@ -478,196 +499,20 @@ def _scene_geom_nodes(app):
 
 
 # ---------------------------------------------------------------------------
-# Развёртка
-# ---------------------------------------------------------------------------
-def _beam_directions(index0, count, cfg, rng):
-    """Направления лучей в системе сенсора (x — вправо, y — вперёд, z — вверх).
-
-    Поле зрения у лидара СВОЁ и с полем зрения камеры никак не связано. Общая
-    с камерой только ПОЗА: сенсор стоит в камере, его ось вращения — это ось
-    «вверх» камеры, а нулевой азимут — её направление взгляда. Наклонили
-    камеру — вместе с ней наклонилась и вся полоса обзора.
-
-    ПОЧЕМУ ФАЗЫ СЛУЧАЙНЫЕ, А НЕ ПО ПОРЯДКУ. Развёртка — это ОДНА кривая на
-    сфере, и если идти по ней подряд, точки ложатся ниткой: замер на
-    паспортных частотах L2 даёт шаг 0.44° вдоль траектории при 0.20° между
-    соседними её проходами. То есть точки вдоль нитки РЕЖЕ, чем сами нитки
-    друг к другу, — глаз читает это как пересекающиеся линии сканирования,
-    которых на реальных снимках нет. У живого сенсора миллион точек
-    копится секундами: за это время платформа дрожит, фаза вращения уходит,
-    и от идеальной кривой остаётся только ПЛОТНОСТЬ — куда механика чаще
-    заводит луч, там точек больше.
-
-    Поэтому фазы развёртки берутся случайными, а формулы механики остаются
-    ровно те же: распределение углов совпадает с траекторным до последнего
-    знака, а нитки исчезают. Кому нужна именно кривая (посмотреть на узор) —
-    настройка «trajectory» возвращает последовательный обход.
-
-    «spin» — механика Unitree L2. Голова крутится вокруг оси «вверх» с
-    частотой spin_hz (паспортные 5.55 Гц), быстрый элемент гоняет луч по
-    КОНУСУ вокруг оси головы с частотой vertical_hz (216 Гц). Половина угла
-    конуса — это и есть половина вертикального поля зрения: 45° дают
-    паспортные 360°x90°. В траекторном режиме за оборот головы укладывается
-    216/5.55 = 38.9 окружности через 9.25° по азимуту; отношение нецелое,
-    поэтому следующий оборот кладёт их в промежутки предыдущего.
-
-    Вертикальный обзор шире полусферы (>180°) означает, что луч переваливает
-    через полюс: угол места физически не бывает больше 90°, поэтому «96° вверх
-    и 96° вниз» — это полный круговой охват с перехлёстом в 6° за полюсами.
-    У розетки то же самое выражается углом раствора конуса: 360° — полная
-    сфера.
-
-    «rosette» — розетка Ризли (два встречно вращающихся клина), схема Livox:
-    луч отклоняется от оси КАМЕРЫ на угол
-
-        theta = half_v * |cos((a1 - a2) / 2)|,  азимут вокруг оси = (a1+a2)/2,
-
-    то есть узор рисуется окружностями, стягивающимися к оси взгляда:
-    плотность точек на единицу телесного угла максимальна ровно там, куда
-    смотрит камера. Это КОНУСНЫЙ сенсор — его ширина задаётся вертикальным
-    полем зрения, а обзор по азимуту к нему не применяется (360° по кругу и
-    сгущение в одну точку — вещи несовместимые).
-
-    index0 — глобальный номер первого луча: в траекторном режиме фаза
-    продолжается между пакетами, иначе каждый пакет рисовал бы одну и ту же
-    розетку поверх предыдущей.
-    """
-    half_h = math.radians(float(cfg["fov_h_deg"])) * 0.5
-    half_v = math.radians(float(cfg["fov_v_deg"])) * 0.5
-    jitter = math.radians(float(cfg["jitter_deg"]))
-    walk = bool(cfg["trajectory"])
-    i = np.arange(index0, index0 + count, dtype=np.float64)
-
-    if cfg["pattern"] == "spin":
-        if walk:
-            # Время отсчёта: развёртка задана В ГЕРЦАХ, как в паспорте.
-            t = i / max(1.0, float(cfg["point_rate"]))
-            alpha = 2.0 * math.pi * float(cfg["spin_hz"]) * t
-            psi = 2.0 * math.pi * float(cfg["vertical_hz"]) * t
-        else:
-            # Голова крутится равномерно -> азимут равновероятен; фаза
-            # вертикальной развёртки тоже равномерна. Плотность по углу
-            # места при этом получается ТА ЖЕ, что и у обхода.
-            alpha = rng.uniform(-math.pi, math.pi, size=count)
-            psi = rng.uniform(0.0, 2.0 * math.pi, size=count)
-
-        sa = np.sin(alpha)
-        ca = np.cos(alpha)
-
-        if half_v <= 0.5 * math.pi + 1e-9:
-            # Конус вокруг оси головы h = (sin a, cos a, 0). Ортонормированная
-            # пара поперёк неё: u1 = (0,0,1) и u2 = h x u1. Луч =
-            # h*cos(beta) + (u1*cos(psi) + u2*sin(psi))*sin(beta), угол места
-            # пробегает +-beta — то есть вертикальный обзор равен 2*beta.
-            beta = np.full(len(alpha), half_v)
-            if jitter > 0.0:
-                # Дрожание конуса и привода: ломает идеально гладкую
-                # траекторию, по которой сеть иначе выучивает развёртку.
-                beta = beta + rng.normal(0.0, jitter, size=len(alpha))
-                psi = psi + rng.normal(0.0, jitter, size=len(alpha))
-            sb = np.sin(beta)
-            cb = np.cos(beta)
-            dx = sa * cb + ca * np.sin(psi) * sb
-            dy = ca * cb - sa * np.sin(psi) * sb
-            dz = np.cos(psi) * sb
-        else:
-            # Обзор ШИРЕ ПОЛУСФЕРЫ. Конусом его не выразить: при половине
-            # угла больше 90° конус раскрывается назад и полоса начинает
-            # СУЖАТЬСЯ (у beta = 96° остаётся +-84°, да ещё с дырой у
-            # полюсов). Механика тут другая — не наклонённый конус, а
-            # зеркало, ведущее луч по БОЛЬШОМУ КРУГУ в вертикальной
-            # плоскости: угол phi отсчитывается от оси головы, и за 90° луч
-            # переваливает через полюс, выходя с противоположного азимута.
-            # На 180° обе ветки совпадают тождественно (конус с beta = 90°
-            # и есть большой круг), поэтому шва между ними нет.
-            if walk:
-                # Зеркало вращается равномерно и гасится вне сектора —
-                # качать его на 192° туда-сюда нечем.
-                frac = (psi / (2.0 * math.pi)) % 1.0
-                phi = -half_v + 2.0 * half_v * frac
-            else:
-                phi = rng.uniform(-half_v, half_v, size=len(alpha))
-            if jitter > 0.0:
-                phi = phi + rng.normal(0.0, jitter, size=len(alpha))
-                alpha = alpha + rng.normal(0.0, jitter, size=len(alpha))
-                sa = np.sin(alpha)
-                ca = np.cos(alpha)
-            cp = np.cos(phi)
-            dx = sa * cp
-            dy = ca * cp
-            dz = np.sin(phi)
-
-        if half_h < math.pi - 1e-6:
-            # Секторный сенсор: лучи вне сектора просто не излучаются.
-            # Азимут берём с ГОТОВОГО луча — за полюсом он развёрнут на 180°.
-            keep = np.abs(np.arctan2(dx, dy)) <= half_h
-            dx, dy, dz = dx[keep], dy[keep], dz[keep]
-    else:
-        ratio = float(cfg["circle_ratio"])
-        if walk:
-            per_circle = max(8.0, float(cfg["beams_per_circle"]))
-            w1 = 2.0 * math.pi / per_circle
-            a1 = i * w1
-            a2 = -i * w1 * ratio
-        else:
-            # Клинья крутятся с несоизмеримыми скоростями, поэтому их фазы
-            # равномерны и НЕЗАВИСИМЫ — сумма двух равномерных фаз даёт то же
-            # распределение радиуса |cos((a1-a2)/2)|, что и обход.
-            a1 = rng.uniform(0.0, 2.0 * math.pi, size=count)
-            a2 = rng.uniform(0.0, 2.0 * math.pi, size=count)
-
-        u = np.cos(a1) + np.cos(a2)
-        v = np.sin(a1) + np.sin(a2)
-        # Нормируем на 2 (максимум суммы двух единичных векторов) — радиус
-        # приходит в долях половины поля зрения.
-        r = np.hypot(u, v) * 0.5
-        psi = np.arctan2(v, u)
-
-        # Сгущение к центру: r' = r^bias. Показатель >1 подтягивает окружности
-        # к оси, <1 растаскивает их к краю. Физическая розетка — это bias = 1.
-        bias = float(cfg["center_bias"])
-        if abs(bias - 1.0) > 1e-3:
-            r = np.power(np.clip(r, 0.0, 1.0), max(0.05, bias))
-
-        # theta до 180° — конус, раскрытый в полную сферу; формула
-        # (sin t cos p, cos t, sin t sin p) верна на всём диапазоне.
-        theta = r * half_v
-        if jitter > 0.0:
-            theta = theta + rng.normal(0.0, jitter, size=theta.shape)
-            # Поперёк луча дрожание тоже равно jitter: sin(theta)*dpsi.
-            psi = psi + rng.normal(0.0, jitter, size=psi.shape) / np.maximum(
-                np.sin(np.abs(theta)), 1e-3)
-        theta = np.clip(theta, 0.0, half_v)
-
-        st = np.sin(theta)
-        dx = st * np.cos(psi)
-        dy = np.cos(theta)
-        dz = st * np.sin(psi)
-
-    dirs = np.empty((len(dx), 3), dtype=np.float32)
-    dirs[:, 0] = dx        # вправо
-    dirs[:, 1] = dy        # вперёд (ось взгляда камеры)
-    dirs[:, 2] = dz        # вверх
-    # Дрожание конуса чуть сбивает длину — нормируем, трассировщику нужен
-    # единичный вектор.
-    dirs /= np.maximum(np.linalg.norm(dirs, axis=1, keepdims=True), 1e-12)
-    return dirs
-
-
-# ---------------------------------------------------------------------------
 # Результат съёмки
 # ---------------------------------------------------------------------------
 class LidarScan:
     """Облако точек одного кадра плюс всё, что о нём нужно знать датасету."""
 
     def __init__(self, points, distances, intensity, labels, colors,
-                 scan_time, meta):
+                 scan_time, meta, rings=None):
         self.points = points          # (N,3) float32
         self.distances = distances    # (N,)  float32, метры
         self.intensity = intensity    # (N,)  float32, 0..1
         self.labels = labels          # (N,)  uint8, см. CLASS_ORDER
         self.colors = colors          # (N,3) uint8 | None
         self.scan_time = scan_time    # (N,)  float32, 0..1 — фаза развёртки
+        self.rings = rings            # (N,)  uint16 | None — канал/линия
         self.meta = meta
 
     def __len__(self):
@@ -677,21 +522,25 @@ class LidarScan:
     def write_ply(self, path, binary=True, with_color=True):
         """Записать облако в .ply.
 
-        Свойства сверх xyz: intensity (0..1), метка класса, фаза развёртки и
+        Свойства сверх xyz: intensity (0..1), метка класса, фаза развёртки,
+        номер кольца (только у развёрток с каналами — многолучевой и
+        растровой: у розетки и зеркала колец нет, и выдумывать их нельзя) и
         (опционально) цвет класса из палитры сегментации. Цвет дублирует
         метку, но без него облако не открыть глазами ни в одном вьюере.
         """
         n = len(self.points)
         colors = self.colors if (with_color and self.colors is not None) else None
+        rings = self.rings
 
         header = [
             "ply",
             "format %s 1.0" % ("binary_little_endian" if binary else "ascii"),
             "comment IQoko 3D-simulator virtual lidar",
         ]
-        for key in ("backend", "frame", "pattern", "fov_h_deg", "fov_v_deg",
-                    "accuracy_mm", "max_range_m", "sensor_position",
-                    "sensor_forward"):
+        for key in ("backend", "preset", "frame", "axes", "pattern", "layout",
+                    "fov_h_deg", "fov_v_deg", "accuracy_mm", "max_range_m",
+                    "scan_duration_s", "mount_pitch_deg", "sensor_position",
+                    "sensor_forward", "sensor_up"):
             value = self.meta.get(key)
             if value is not None:
                 header.append(f"comment {key} {value}")
@@ -705,16 +554,23 @@ class LidarScan:
             "property float scan_t",
             "property uchar label",
         ]
+        if rings is not None:
+            header.append("property ushort ring")
         if colors is not None:
             header += ["property uchar red",
                        "property uchar green",
                        "property uchar blue"]
         header.append("end_header")
-        blob = ("\n".join(header) + "\n").encode("ascii")
+        # Заголовок ply по стандарту ascii, и читатели (plyfile, Open3D)
+        # декодируют его именно так — кириллица в комментарии сломала бы
+        # чтение всего файла. Значения выше ascii и есть; replace — страховка.
+        blob = ("\n".join(header) + "\n").encode("ascii", "replace")
 
         fields = [("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
                   ("intensity", "<f4"), ("range", "<f4"), ("scan_t", "<f4"),
                   ("label", "u1")]
+        if rings is not None:
+            fields.append(("ring", "<u2"))
         if colors is not None:
             fields += [("red", "u1"), ("green", "u1"), ("blue", "u1")]
         rows = np.empty(n, dtype=np.dtype(fields))
@@ -725,6 +581,8 @@ class LidarScan:
         rows["range"] = self.distances
         rows["scan_t"] = self.scan_time
         rows["label"] = self.labels
+        if rings is not None:
+            rows["ring"] = rings
         if colors is not None:
             rows["red"] = colors[:, 0]
             rows["green"] = colors[:, 1]
@@ -738,11 +596,15 @@ class LidarScan:
                 # ascii пишем сами: np.savetxt на миллионе точек и с
                 # разнотипными колонками работает минутами.
                 fmt = "%.4f %.4f %.4f %.4f %.4f %.5f %d"
+                if rings is not None:
+                    fmt += " %d"
                 if colors is not None:
                     fmt += " %d %d %d"
                 cols = [self.points[:, 0], self.points[:, 1],
                         self.points[:, 2], self.intensity, self.distances,
                         self.scan_time, self.labels]
+                if rings is not None:
+                    cols.append(rings)
                 if colors is not None:
                     cols += [colors[:, 0], colors[:, 1], colors[:, 2]]
                 stacked = np.column_stack(cols)
@@ -817,8 +679,9 @@ class LidarScanner:
             # Подпись сцены = ключи её узлов. Тот же ключ, что у кэша,
             # поэтому изменившийся меш одновременно и промахивается мимо
             # кэша, и заставляет пересобрать BVH.
-            signature.append((gnp.get_key(), class_name, key))
+            signature.append((class_name, key))
             offset += len(verts)
+        self._cache.sweep()
 
         if not chunks_v:
             return None
@@ -847,13 +710,24 @@ class LidarScanner:
         return True
 
     # ------------------------------------------------------------------
-    def _sensor_frame(self):
-        """(origin, right, forward, up) камеры в мировых координатах.
+    def _sensor_frame(self, cfg):
+        """(origin, right, forward, up) СЕНСОРА в мировых координатах.
 
-        Лидар стоит В КАМЕРЕ: ось сенсора = направление взгляда, поэтому
-        случайная поза кадра из датасета автоматически становится позой
-        сенсора, и мельчайшие окружности розетки ложатся туда, куда смотрит
-        камера.
+        Лидар стоит В КАМЕРЕ: при нулевом наклоне установки ось «вперёд»
+        сенсора = направление взгляда, «вверх» (ось вращения, купол) = верх
+        камеры, поэтому случайная поза кадра из датасета автоматически
+        становится позой сенсора, и мельчайшие окружности розетки ложатся
+        туда, куда смотрит камера.
+
+        mount_pitch_deg наклоняет сенсор вперёд вокруг оси «вправо» камеры,
+        и это ровно угол места, под которым сенсор видит ось камеры: 90° —
+        купол смотрит вдоль взгляда (полусферические пресеты: зенит, где
+        у L2 гуще всего, а у кольцевых больше всего точек на кузове, — в
+        центре кадра), 45° — кадр в середине купола, где кольца JT128
+        ровнее и чаще, 180° — сенсор вверх ногами, −20° —
+        направленный Robin задран так, что середина его обзора (−20° по углу
+        места) ложится на ось камеры. Поворот вокруг «вправо» сохраняет
+        правую тройку: right x forward' = up'.
 
         Поза берётся с base.cam (узел с линзой), а не с base.camera: у
         родителя может быть своя трансформация.
@@ -868,12 +742,27 @@ class LidarScanner:
         def _v(vec):
             return np.array([vec[0], vec[1], vec[2]], dtype=np.float64)
 
-        return (origin, _v(quat.get_right()), _v(quat.get_forward()),
-                _v(quat.get_up()))
+        right, forward, up = (_v(quat.get_right()), _v(quat.get_forward()),
+                              _v(quat.get_up()))
+        pitch = math.radians(float(cfg.get("mount_pitch_deg", 0.0)))
+        if abs(pitch) > 1e-9:
+            c, s = math.cos(pitch), math.sin(pitch)
+            forward, up = forward * c - up * s, up * c + forward * s
+        return origin, right, forward, up
 
     # ------------------------------------------------------------------
     def scan(self, settings, seed=None):
-        """Снять облако точек. Возвращает LidarScan либо None."""
+        """Снять облако точек. Возвращает LidarScan либо None.
+
+        Сколько снимать, решает budget:
+          points — набрать случайное число ВОЗВРАТОВ из [points_min,
+                   points_max], досылая лучи пакетами (доля попаданий заранее
+                   неизвестна). Так копит облако неповторяющийся сенсор;
+          time   — отработать ровно scan_time_s секунд развёртки и отдать
+                   столько возвратов, сколько вышло. Так выглядит КАДР
+                   настоящего сенсора: у JT128 за 0.1 с не бывает больше
+                   115 200 точек, сколько бы их ни хотелось.
+        """
         backend = _pick_backend()
         if backend is None:
             return None
@@ -884,32 +773,51 @@ class LidarScanner:
         if not self._ensure_bvh(backend, cfg["max_range_m"]):
             return None
 
-        origin, right, forward, up = self._sensor_frame()
+        origin, right, forward, up = self._sensor_frame(cfg)
         basis = np.stack([right, forward, up])       # (3,3): строки — оси
 
-        target = int(rng.integers(int(cfg["points_min"]),
-                                  int(cfg["points_max"]) + 1))
-        max_beams = int(target * MAX_BEAM_FACTOR)
+        by_time = cfg["budget"] == "time"
+        target = None if by_time else int(
+            rng.integers(int(cfg["points_min"]), int(cfg["points_max"]) + 1))
+        plan = make_plan(cfg, rng)
+        if by_time:
+            max_beams = plan.samples_for_time(cfg["scan_time_s"])
+            if max_beams > MAX_TIME_SAMPLES:
+                print(f"[Lidar] {cfg['scan_time_s']} с развёртки — это "
+                      f"{max_beams} лучей; режу до {MAX_TIME_SAMPLES}")
+                max_beams = MAX_TIME_SAMPLES
+        else:
+            max_beams = int(target * MAX_BEAM_FACTOR)
         t_max = float(cfg["max_range_m"])
         t_min = float(cfg["min_range_m"])
         sigma = float(cfg["accuracy_mm"]) / 1000.0 / 3.0
         dropout = float(cfg["dropout_pct"]) / 100.0
+
+        # Систематика дальности: паспортная «точность ±X» у многоканального
+        # сенсора — это в первую очередь смещение каждого КАНАЛА, постоянное
+        # в пределах кадра (кольца облака чуть разъезжаются по дальности).
+        # У развёрток без каналов это одно смещение на весь кадр.
+        bias_sigma = float(cfg["bias_mm"]) / 1000.0 / 3.0
+        ring_bias = (rng.normal(0.0, bias_sigma, size=max(1, plan.rings))
+                     if bias_sigma > 0.0 else None)
+        near_field = plan.near_field()
+
+        native = (presets.native_axes(cfg["preset"])
+                  if cfg["frame"] == "native" else None)
+        to_native = (np.asarray(native[1], dtype=np.float64)
+                     if native is not None else None)
 
         parts = []
         got = 0
         emitted = 0
         t_start = time.perf_counter()
 
-        while got < target and emitted < max_beams:
+        while emitted < max_beams and (target is None or got < target):
             count = int(min(BATCH, max_beams - emitted))
-            local = _beam_directions(emitted, count, cfg, rng)
-            # Секторный «spin» часть лучей не излучает вовсе — тогда номер
-            # луча уже не индекс в пакете, но для фазы развёртки хватает
-            # линейной шкалы по излучённым.
-            # Номер луча в развёртке; в долю от полной развёртки переведём
-            # в конце — сколько лучей уйдёт всего, здесь ещё не известно.
-            phase = np.linspace(emitted, emitted + count, num=len(local),
-                                endpoint=False, dtype=np.float64)
+            # Направления в системе сенсора, время выстрела (с от начала
+            # кадра) и номер кольца. Часть слотов план не излучает вовсе
+            # (вне сектора, ниже купола) — счёт ведётся по слотам.
+            local, t_shot, ring = plan.emit(emitted, count)
             emitted += count
             if len(local) == 0:
                 continue
@@ -923,56 +831,76 @@ class LidarScanner:
             hit = (dist >= t_min) & (dist <= t_max) & (face >= 0)
             if not np.any(hit):
                 continue
+            cols = {
+                "dist": dist[hit].astype(np.float64),
+                "face": face[hit].astype(np.int64),
+                "local": local[hit],
+                "world": world[hit],
+                "t": t_shot[hit],
+            }
+            if ring is not None:
+                cols["ring"] = ring[hit]
 
-            dist = dist[hit].astype(np.float64)
-            face = face[hit].astype(np.int64)
-            local_hit = local[hit]
-            world_hit = world[hit]
-            phase = phase[hit]
+            def take(keep):
+                for key in cols:
+                    cols[key] = cols[key][keep]
 
             # Угол падения по ГЕОМЕТРИЧЕСКОЙ нормали грани: она одинакова у
             # всех бэкендов, в отличие от нормали из их собственных запросов.
-            tri = self._verts[self._faces[face]].astype(np.float64)
+            tri = self._verts[self._faces[cols["face"]]].astype(np.float64)
             nrm = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
             nlen = np.linalg.norm(nrm, axis=1, keepdims=True)
             nrm = nrm / np.maximum(nlen, 1e-12)
-            cos_inc = np.abs(np.einsum("ij,ij->i", nrm, world_hit))
+            cols["cos"] = np.abs(np.einsum("ij,ij->i", nrm, cols["world"]))
 
             # Потери возврата. Скользящий луч рассеивает энергию мимо
             # приёмника, поэтому у граней «в профиль» промахов кратно больше,
             # чем номинальные проценты: это и рисует в облаке характерные
             # прорехи на бортах и на дальнем скате насыпи.
             if dropout > 0.0:
-                p_drop = np.clip(dropout * (1.5 - cos_inc), 0.0, 1.0)
-                keep = rng.random(len(dist)) >= p_drop
-                if not np.any(keep):
-                    continue
-                dist, face, cos_inc = dist[keep], face[keep], cos_inc[keep]
-                local_hit = local_hit[keep]
-                world_hit = world_hit[keep]
-                phase = phase[keep]
+                p_drop = np.clip(dropout * (1.5 - cols["cos"]), 0.0, 1.0)
+                take(rng.random(len(p_drop)) >= p_drop)
 
             # Шум дальномера. sigma = точность/3: паспортное «±3 мм» — это
             # практически весь разброс, то есть три сигмы, а не одна.
+            dist = cols["dist"]
             if sigma > 0.0:
                 dist = dist + rng.normal(0.0, sigma, size=dist.shape)
-                dist = np.maximum(dist, t_min)
+            if ring_bias is not None:
+                dist = dist + (ring_bias[cols["ring"]] if "ring" in cols
+                               else ring_bias[0])
+            cols["dist"] = np.maximum(dist, t_min)
 
+            # Ближняя зона: часть каналов на малой дальности отключается
+            # прошивкой (JT128: ближе 0.35 м — 63 канала из 128, ближе
+            # 0.5 м — 68). Решает ИЗМЕРЕННАЯ дальность, поэтому после шума.
+            if near_field and "ring" in cols:
+                keep = np.ones(len(cols["dist"]), dtype=bool)
+                for limit, allowed in near_field:
+                    keep &= ~((cols["dist"] < limit) & ~allowed[cols["ring"]])
+                take(keep)
+
+            if len(cols["dist"]) == 0:
+                continue
+            dist = cols["dist"]
             falloff = np.minimum(1.0,
                                  (INTENSITY_REF_M / np.maximum(dist, 1e-3)) ** 2)
-            intensity = np.clip(cos_inc * falloff, 0.0, 1.0)
+            intensity = np.clip(cols["cos"] * falloff, 0.0, 1.0)
 
             if cfg["frame"] == "world":
-                pts = origin[None, :] + world_hit * dist[:, None]
+                pts = origin[None, :] + cols["world"] * dist[:, None]
             else:
-                pts = local_hit.astype(np.float64) * dist[:, None]
+                pts = cols["local"].astype(np.float64) * dist[:, None]
+                if to_native is not None:
+                    pts = pts @ to_native.T
 
             parts.append((
                 pts.astype(np.float32),
                 dist.astype(np.float32),
                 intensity.astype(np.float32),
-                self._face_class[face],
-                phase,
+                self._face_class[cols["face"]],
+                cols["t"],
+                cols.get("ring"),
             ))
             got += len(dist)
 
@@ -980,14 +908,21 @@ class LidarScanner:
             print("[Lidar] ни одного возврата: камера смотрит мимо геометрии")
             return None
 
-        points = np.concatenate([p[0] for p in parts])[:target]
-        dist = np.concatenate([p[1] for p in parts])[:target]
-        intensity = np.concatenate([p[2] for p in parts])[:target]
-        labels = np.concatenate([p[3] for p in parts])[:target]
-        phase = np.concatenate([p[4] for p in parts])[:target]
+        keep_n = target if target is not None else got
+        points = np.concatenate([p[0] for p in parts])[:keep_n]
+        dist = np.concatenate([p[1] for p in parts])[:keep_n]
+        intensity = np.concatenate([p[2] for p in parts])[:keep_n]
+        labels = np.concatenate([p[3] for p in parts])[:keep_n]
+        t_shot = np.concatenate([p[4] for p in parts])[:keep_n]
+        rings = None
+        if plan.rings:
+            rings = np.concatenate([p[5] for p in parts])[:keep_n] \
+                .astype(np.uint16)
         # Фаза развёртки 0..1: у настоящего сенсора это метка времени точки,
-        # по ней восстанавливается порядок обхода внутри кадра.
-        phase = (phase / max(1.0, float(emitted))).astype(np.float32)
+        # по ней восстанавливается порядок обхода внутри кадра. В секунды
+        # переводится умножением на scan_duration_s из метаданных.
+        duration = float(emitted) / max(1e-9, plan.rate)
+        phase = (t_shot / max(1e-12, duration)).astype(np.float32)
 
         colors = None
         palette = self._palette()
@@ -1003,22 +938,41 @@ class LidarScanner:
                 lut[CLASS_ID["background"]] = SCENE_FALLBACK_RGB
             colors = lut[labels]
 
+        if cfg["frame"] == "world":
+            axes = "world (Panda3D render)"
+        elif native is not None:
+            axes = native[0]
+        else:
+            axes = ("x=right, y=forward (azimuth 0), z=up (sensor axis = "
+                    "camera pose + mount_pitch_deg)")
+
         elapsed = time.perf_counter() - t_start
         meta = {
             "backend": backend.name,
+            "preset": cfg["preset"],
+            "preset_title": presets.preset_title(cfg["preset"]),
+            "preset_changed": presets.preset_diff(cfg),
             "frame": cfg["frame"],
-            "axes": ("x=right, y=forward, z=up (Panda3D camera)"
-                     if cfg["frame"] == "sensor" else "world (Panda3D render)"),
+            "axes": axes,
             "points": int(len(points)),
-            "points_requested": int(target),
+            "points_requested": int(target) if target is not None else None,
+            "budget": cfg["budget"],
+            "scan_time_s": float(cfg["scan_time_s"]),
+            "scan_duration_s": round(duration, 6),
             "beams_emitted": int(emitted),
             "hit_rate": (float(got) / emitted) if emitted else 0.0,
             "seconds": round(elapsed, 3),
             "pattern": cfg["pattern"],
+            "layout": cfg["layout"],
+            "rings": int(plan.rings),
+            "pattern_info": plan.describe(),
             "fov_h_deg": float(cfg["fov_h_deg"]),
             "fov_v_deg": float(cfg["fov_v_deg"]),
+            "channels": int(cfg["channels"]),
+            "elev_min_deg": float(cfg["elev_min_deg"]),
             "accuracy_mm": float(cfg["accuracy_mm"]),
             "range_sigma_m": sigma,
+            "bias_mm": float(cfg["bias_mm"]),
             "min_range_m": t_min,
             "max_range_m": t_max,
             "dropout_pct": float(cfg["dropout_pct"]),
@@ -1030,6 +984,7 @@ class LidarScanner:
             "spin_hz": float(cfg["spin_hz"]),
             "vertical_hz": float(cfg["vertical_hz"]),
             "point_rate": float(cfg["point_rate"]),
+            "mount_pitch_deg": float(cfg["mount_pitch_deg"]),
             "sensor_position": [round(float(v), 6) for v in origin],
             "sensor_forward": [round(float(v), 6) for v in forward],
             "sensor_up": [round(float(v), 6) for v in up],
@@ -1040,15 +995,17 @@ class LidarScanner:
                 for name in CLASS_ORDER
             },
         }
-        if len(points) < target:
+        if target is not None and len(points) < target:
             meta["truncated"] = True
             print(f"[Lidar] набрано {len(points)} из {target} точек за "
                   f"{emitted} лучей — сцена не закрывает поле зрения")
 
-        print(f"[Lidar] {len(points)} точек за {elapsed:.2f} с "
-              f"({backend.name}, попаданий "
+        print(f"[Lidar] {presets.preset_short(cfg['preset'])}: "
+              f"{len(points)} точек за {elapsed:.2f} с "
+              f"({backend.name}, {emitted} лучей, попаданий "
               f"{meta['hit_rate'] * 100:.0f}%)")
-        return LidarScan(points, dist, intensity, labels, colors, phase, meta)
+        return LidarScan(points, dist, intensity, labels, colors, phase, meta,
+                         rings=rings)
 
     # ------------------------------------------------------------------
     def _palette(self):
@@ -1072,14 +1029,22 @@ class LidarScanner:
 # ---------------------------------------------------------------------------
 # Параметры
 # ---------------------------------------------------------------------------
-# Умолчания — паспорт Unitree 4D LiDAR L2: поле зрения 360x90 (96 в режиме
-# отрицательных углов), дальность 0.05-30 м, 128 000 отсчётов в секунду,
-# горизонтальная развёртка 5.55 Гц, вертикальная 216 Гц.
+# Умолчания — «свой» сенсор с частотами Unitree L2 и конусной развёрткой,
+# как было до появления пресетов: старые конфиги без новых ключей снимают
+# ровно то же облако. Настоящие паспорта сенсоров — в lidar_presets
+# (apply_preset), их выбирают в диалоге датасета.
 DEFAULT_SETTINGS = {
+    "preset": presets.CUSTOM,
     "points_min": 500000,
     "points_max": 1000000,
+    "budget": "points",
+    "scan_time_s": 0.1,
     "accuracy_mm": 3.0,
+    "bias_mm": 0.0,
     "pattern": "spin",
+    "layout": "uniform",
+    "channels": 32,
+    "elev_min_deg": -15.0,
     "fov_h_deg": 360.0,
     "fov_v_deg": 90.0,
     "min_range_m": 0.05,
@@ -1093,13 +1058,16 @@ DEFAULT_SETTINGS = {
     "vertical_hz": 216.0,
     "point_rate": 128000.0,
     "trajectory": False,
+    "mount_pitch_deg": 0.0,
     "frame": "sensor",
     "binary": True,
     "color": True,
 }
 
-FRAMES = ("sensor", "world")
-PATTERNS = ("rosette", "spin")
+# native — оси, которые отдаёт драйвер выбранного сенсора (см.
+# lidar_presets.NATIVE_AXES); у «своего» сенсора совпадает с sensor.
+FRAMES = ("sensor", "native", "world")
+BUDGETS = ("points", "time")
 
 
 def default_settings():
@@ -1132,12 +1100,31 @@ def normalize_settings(settings):
     if cfg["points_max"] < cfg["points_min"]:
         cfg["points_max"] = cfg["points_min"]
 
+    if cfg["preset"] != presets.CUSTOM and cfg["preset"] not in presets.PRESETS:
+        cfg["preset"] = presets.CUSTOM
+    if cfg["budget"] not in BUDGETS:
+        cfg["budget"] = DEFAULT_SETTINGS["budget"]
+    cfg["scan_time_s"] = _clamp(cfg["scan_time_s"], 0.001, 120.0, 0.1)
     cfg["accuracy_mm"] = _clamp(cfg["accuracy_mm"], 0.0, 500.0, 3.0)
+    cfg["bias_mm"] = _clamp(cfg["bias_mm"], 0.0, 500.0, 0.0)
     if cfg["pattern"] not in PATTERNS:
         cfg["pattern"] = DEFAULT_SETTINGS["pattern"]
+    # Раскладка лучей осмыслена только у развёрток с каналами; у остальных
+    # её держим «равномерной», чтобы сравнение с паспортом не спотыкалось о
+    # хвост от прежнего выбора.
+    allowed = presets.layouts_for(cfg["pattern"])
+    if cfg["layout"] not in allowed:
+        cfg["layout"] = allowed[0] if allowed else "uniform"
+    try:
+        cfg["channels"] = max(1, min(512, int(cfg["channels"])))
+    except (TypeError, ValueError):
+        cfg["channels"] = DEFAULT_SETTINGS["channels"]
+    cfg["elev_min_deg"] = _clamp(cfg["elev_min_deg"], -90.0, 90.0, -15.0)
+    cfg["mount_pitch_deg"] = _clamp(cfg["mount_pitch_deg"], -180.0, 180.0,
+                                    0.0)
     cfg["fov_h_deg"] = _clamp(cfg["fov_h_deg"], 1.0, 360.0, 360.0)
     # Потолок 360°, а не 180°: у сенсора шире полусферы луч уходит за полюс
-    # (см. _beam_directions), и запрещать это незачем — паспортные 90/96° тут
+    # (см. lidar_patterns), и запрещать это незачем — паспортные 90/96° тут
     # только умолчание, а не предел.
     cfg["fov_v_deg"] = _clamp(cfg["fov_v_deg"], 1.0, 360.0, 90.0)
     cfg["spin_hz"] = _clamp(cfg["spin_hz"], 0.01, 1000.0, 5.55)
@@ -1161,7 +1148,8 @@ def normalize_settings(settings):
     cfg["circle_ratio"] = ratio
 
     ratio_spin = cfg["vertical_hz"] / max(1e-6, cfg["spin_hz"])
-    if abs(ratio_spin - round(ratio_spin)) < 1e-3:
+    if cfg["pattern"] in ("spin", "mirror") and \
+            abs(ratio_spin - round(ratio_spin)) < 1e-3:
         # Целое число взмахов на оборот — развёртка замыкается в решётку из
         # вертикальных полос вместо облака.
         cfg["vertical_hz"] = cfg["vertical_hz"] + 0.11 * cfg["spin_hz"]

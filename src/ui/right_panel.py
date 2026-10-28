@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 
 from PyQt6.QtCore import Qt, QPoint, QSize, QTimer, pyqtSignal
 from PyQt6.QtGui import QActionGroup, QColor, QFontMetrics, QPixmap
@@ -433,6 +434,8 @@ class RightPanel(FloatingPanel):
     # Вкладка «Датасет».
     datasetSettingsRequested = pyqtSignal()
     datasetStartRequested    = pyqtSignal()
+    # Внутренний: записи, загруженные фоновым потоком (list[Reconstruction]).
+    _reconsFetched           = pyqtSignal(object)
 
     PANEL_WIDTH = 344
 
@@ -474,15 +477,16 @@ class RightPanel(FloatingPanel):
         self.lst_recon.currentItemChanged.connect(self._on_recon_changed)
         self.lst_recon.itemClicked.connect(self._on_recon_clicked)
 
-        # Стартовое состояние списка записей.
-        if self._recons:
-            self.lst_recon.setCurrentRow(0)
-            self._selected_rec = self._recons[0]
-            self._populate_details(self._recons[0])
-        else:
-            self._selected_rec = None
-            self._populate_details(None)
-            self.btn_run_recon.setEnabled(False)
+        # Стартовое состояние списка записей: пусто, пока они не пришли.
+        self._selected_rec = None
+        self._populate_details(None)
+        self.btn_run_recon.setEnabled(False)
+
+        # Записи — это запросы к серверу на секунду-две, поэтому не на пути
+        # запуска: фоновый поток, список заполнится, когда они придут.
+        self._reconsFetched.connect(self._on_recons_fetched)
+        threading.Thread(target=self._fetch_recons, name="recons-fetch",
+                         daemon=True).start()
 
     # ==================================================================
     # Каркас
@@ -719,7 +723,9 @@ class RightPanel(FloatingPanel):
     # ==================================================================
     def _build_records_page(self) -> QWidget:
         page, lay = self._page()
-        self._recons: list[Reconstruction] = load_reconstructions()
+        # Заполняется фоновым потоком — см. _fetch_recons.
+        self._recons: list[Reconstruction] = []
+        self._recons_loading = True
 
         head = QHBoxLayout()
         head.setSpacing(8)
@@ -808,7 +814,8 @@ class RightPanel(FloatingPanel):
                 self.lst_recon.addItem(item)
                 self.lst_recon.setItemWidget(item, row_w)
         else:
-            placeholder = QListWidgetItem("Записей нет")
+            placeholder = QListWidgetItem(
+                "Загрузка…" if self._recons_loading else "Записей нет")
             placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
             placeholder.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.lst_recon.addItem(placeholder)
@@ -1212,6 +1219,35 @@ class RightPanel(FloatingPanel):
         if rec is not None:
             self.reconstructionRunRequested.emit(rec)
 
+    def _fetch_recons(self) -> None:
+        """Фоновый поток: первая страница записей → _on_recons_fetched."""
+        try:
+            recons = load_reconstructions()
+        except Exception as exc:
+            print(f"[RightPanel] load_reconstructions failed: {exc}")
+            recons = []
+        try:
+            self._reconsFetched.emit(recons)
+        except RuntimeError:
+            pass   # панель уже удалена — приложение закрывается
+
+    def _on_recons_fetched(self, recons) -> None:
+        if not self._recons_loading:
+            return   # «Загрузить ещё» успело раньше — его список полнее
+        self._recons_loading = False
+        self._recons = list(recons)
+        self._fill_recon_list()
+        if self._recons:
+            # Первая запись выбирается, как раньше при построении панели,
+            # когда главное окно ещё не было подписано: без сигналов наружу.
+            self.blockSignals(True)
+            try:
+                self.lst_recon.setCurrentRow(0)
+            finally:
+                self.blockSignals(False)
+            self._selected_rec = self._recons[0]
+            self._populate_details(self._recons[0])
+
     def _on_load_more(self) -> None:
         """Подтянуть ещё страницу записей, сохранив выбор."""
         new_limit = getattr(self, "_recon_limit", RECON_PAGE_SIZE) + RECON_PAGE_SIZE
@@ -1228,6 +1264,7 @@ class RightPanel(FloatingPanel):
             self.btn_load_more.setEnabled(True)
 
         sel_name = getattr(self._selected_rec, "name", None) if self._selected_rec else None
+        self._recons_loading = False
         self._recons = new_recons
         self._fill_recon_list()
         if self._recons:

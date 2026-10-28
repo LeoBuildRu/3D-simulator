@@ -93,9 +93,10 @@ from pathlib import Path
 import win32gui
 import win32con
 
-import trimesh
+# trimesh импортируется там, где нужен (perform_AABB_plane,
+# panda_to_trimesh): вместе с networkx и scipy это сотни модулей, на
+# холодном диске — пара секунд старта.
 import numpy as np
-from scipy.spatial import cKDTree
 
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -126,6 +127,17 @@ from rpcore.util.movement_controller import MovementController
 NOISE_AVAILABLE = True
 USE_SCIPY = True
 
+# Что сцена грузит с диска на каждом старте. Декодирование этих 8K/4K
+# JPG/PNG в главном потоке — ~2.5 с; см. MyApp._start_startup_preload.
+GROUND_TEXTURE_PATHS = (
+    "assets/textures/groundPerlin_8k/aerial_beach_03_diff_8k.jpg",
+    "assets/textures/groundPerlin_8k/aerial_beach_03_nor_dx_8k.jpg",
+    "assets/textures/groundPerlin_8k/aerial_beach_03_rough_8k.jpg",
+)
+PARTICLE_TEXTURE_PATH = "assets/textures/leaf.png"
+BASE_SCENE_MODEL_PATH = os.path.join(PROJECT_ROOT, "assets", "models",
+                                     "base_without_ground.bam")
+
 class MyApp(ShowBase):
     def __init__(self, parent_hwnd: int,
                  init_size: tuple = (1920, 1080),
@@ -146,6 +158,10 @@ class MyApp(ShowBase):
         print(f"[MyApp] graphics preset = '{graphics_preset}' "
               f"(engine={preset['engine']})")
 
+        # Модели, прочитанные с диска фоновым потоком (preload_model_files),
+        # ждут здесь, пока load_gltf_model не повесит их в сцену.
+        self._preloaded_models = {}
+
         w, h = init_size
 
         if self.use_render_pipeline:
@@ -162,6 +178,13 @@ class MyApp(ShowBase):
             # Для отладки шейдеров включается обратно: IQOKO_GL_DEBUG=1.
             if os.environ.get("IQOKO_GL_DEBUG") != "1":
                 loadPrcFileData("", "gl-debug #f")
+            # Расширенная статистика скрытого отладчика RP (F5): через 0.5 с
+            # после старта обходит все геометрии сцены (~1.2 с в одном кадре),
+            # потом каждые 0.1 с пересчитывает текстуры. IQOKO_RP_DEBUG_INFO=1 —
+            # включить обратно.
+            if os.environ.get("IQOKO_RP_DEBUG_INFO") != "1":
+                self.render_pipeline.settings[
+                    "pipeline.advanced_debugging_info"] = False
 
             loadPrcFileData("", f"win-size {w} {h}")
             loadPrcFileData("", "window-type onscreen")
@@ -170,6 +193,7 @@ class MyApp(ShowBase):
             loadPrcFileData("", "undecorated true")
 
             ShowBase.__init__(self)
+            self._start_startup_preload()
 
             self.render_pipeline.create(self)
         else:
@@ -191,6 +215,7 @@ class MyApp(ShowBase):
                 loadPrcFileData("", "framebuffer-multisample #t")
 
             ShowBase.__init__(self)
+            self._start_startup_preload()
 
             self._init_lightweight_renderer(preset)
 
@@ -225,20 +250,19 @@ class MyApp(ShowBase):
 
         self.loaded_models = []
         self.model_paths = {}
-        # Модели, прочитанные с диска фоновым потоком (preload_model_files),
-        # ждут здесь, пока load_gltf_model не повесит их в сцену.
-        self._preloaded_models = {}
 
+        self._finish_startup_preload()
         self.setup_scene()
         # ---- Static base scene model -------------------------------------
         # Loads base_without_ground.bam from <project>/models on every
         # launch as the static environment of the scene.
         try:
-            base_path = os.path.join(PROJECT_ROOT, "assets", "models",
-                                     "base_without_ground.bam")
+            base_path = BASE_SCENE_MODEL_PATH
             if os.path.exists(base_path):
-                p3d_path = Filename.fromOsSpecific(base_path).getFullpath()
-                base_np = self.loader.load_model(p3d_path, noCache=True)
+                base_np = self._preloaded_models.pop(base_path, None)
+                if base_np is None or base_np.is_empty():
+                    p3d_path = Filename.fromOsSpecific(base_path).getFullpath()
+                    base_np = self.loader.load_model(p3d_path, noCache=True)
                 if base_np is not None:
                     base_np.reparent_to(self.render)
                     base_np.set_pos(0, 0, 0)
@@ -455,7 +479,7 @@ class MyApp(ShowBase):
                 self.particles = WarpFallingParticles(
                     showbase=self,
                     render_pipeline=self.render_pipeline,
-                    texture="assets/textures/leaf.png",
+                    texture=PARTICLE_TEXTURE_PATH,
                     particle_count=1000,
                     spawn_min=(-30.0, -30.0, 14.0),
                     spawn_max=(30.0, 30.0, 15.0),
@@ -469,6 +493,45 @@ class MyApp(ShowBase):
                 )
             except Exception as e:
                 traceback.print_exc()
+
+    # ==================================================================
+    # Startup preload
+    # ==================================================================
+    def _start_startup_preload(self) -> None:
+        """Начать чтение стартовых текстур и базовой модели в потоках.
+
+        Загрузчик Panda отпускает GIL, поэтому, пока главный поток строит
+        RenderPipeline, текстуры декодируются параллельно на других ядрах и
+        ложатся в TexturePool; setup_scene и частицы потом берут их оттуда,
+        а модель — из _preloaded_models. (lock-to-one-cpu из prc RP процесс
+        к ядру не прибивает: TrueClock создаётся ещё при импорте direct.)
+
+        Зовётся строго ПОСЛЕ ShowBase.__init__: загрузка в потоке, пока
+        главный поток подгружает модуль Panda (DLL), взаимно блокируется.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        textures = list(GROUND_TEXTURE_PATHS)
+        if self.use_render_pipeline and WarpFallingParticles is not None:
+            textures.append(PARTICLE_TEXTURE_PATH)
+        pool = ThreadPoolExecutor(max_workers=len(textures) + 1,
+                                  thread_name_prefix="startup-preload")
+        self._startup_preload = [
+            pool.submit(self.loader.loadTexture, path, okMissing=True)
+            for path in textures
+        ]
+        self._startup_preload.append(
+            pool.submit(self.preload_model_files, [BASE_SCENE_MODEL_PATH]))
+        pool.shutdown(wait=False)
+
+    def _finish_startup_preload(self) -> None:
+        """Дождаться предзагрузки. Ошибки не важны: что не загрузилось,
+        главный поток загрузит сам и сам же о них сообщит."""
+        from concurrent.futures import wait
+
+        futures = getattr(self, "_startup_preload", None) or []
+        self._startup_preload = None
+        wait(futures)
 
     # ==================================================================
     # Controlled shutdown
@@ -1598,6 +1661,8 @@ class MyApp(ShowBase):
         return volume
     
     def perform_AABB_plane(self):
+        import trimesh
+
         if self.gui:
             self.gui.log_message("Начало perform_AABB_plane...")
 
@@ -1740,6 +1805,8 @@ class MyApp(ShowBase):
         return True
 
     def panda_to_trimesh(self, node_path):
+        import trimesh
+
         geom_node = node_path.node()
         if not isinstance(geom_node, GeomNode):
             geom_node_path = node_path.find("**/+GeomNode")
@@ -2070,9 +2137,7 @@ class MyApp(ShowBase):
         # ------------------------------------------------------------------
         # Прямое указание путей к текстурам в папке groundPerlin_8k
         # ------------------------------------------------------------------
-        diffuse_path = "assets/textures/groundPerlin_8k/aerial_beach_03_diff_8k.jpg"
-        normal_path = "assets/textures/groundPerlin_8k/aerial_beach_03_nor_dx_8k.jpg"
-        roughness_path = "assets/textures/groundPerlin_8k/aerial_beach_03_rough_8k.jpg"
+        diffuse_path, normal_path, roughness_path = GROUND_TEXTURE_PATHS
         metallic_path = None  # металличность не используется, будет заглушка
 
         # PERFORMANCE preset (simplepbr): full PBR-friendly material (base
@@ -2821,16 +2886,38 @@ class MyApp(ShowBase):
         downloaded_paths["ground_plane"] = set_config.get("ground_plane")
         return downloaded_paths
 
-    def cache_and_load_model_set(self, set_name: str, set_config: dict) -> bool:
+    def prefetch_model_set(self, set_name: str, set_config: dict):
+        """
+        Фоновая половина смены модели — можно из потока: скачать файлы (если
+        их ещё нет в кэше) и прочитать модели с диска в _preloaded_models.
+        Возвращает то, что потом передаётся в cache_and_load_model_set
+        (cached=...); для локальной модели — None, её грузит load_model_set.
+        """
+        if set_config.get("local"):
+            self.preload_model_files(
+                p if os.path.isabs(p) else os.path.join(PROJECT_ROOT, p)
+                for p in (set_config.get(k) for k in ("other", "cuzov",
+                                                       "napolnitel"))
+                if p)
+            return None
+        cached = self.download_and_cache_model_set(set_name, set_config)
+        self.preload_model_files(
+            cached.get(k) for k in ("other", "cuzov", "napolnitel"))
+        return cached
+
+    def cache_and_load_model_set(self, set_name: str, set_config: dict,
+                                 cached: dict = None) -> bool:
         """
         One-shot helper: download (if needed) + load the selected model set
         into the active Panda3D scene. Replaces gui.py.load_selected_model_set.
+        `cached` — результат prefetch_model_set, если скачивание уже было.
         """
-        try:
-            cached = self.download_and_cache_model_set(set_name, set_config)
-        except Exception as exc:
-            print(f"[cache] failed to cache '{set_name}': {exc}")
-            return False
+        if cached is None:
+            try:
+                cached = self.download_and_cache_model_set(set_name, set_config)
+            except Exception as exc:
+                print(f"[cache] failed to cache '{set_name}': {exc}")
+                return False
 
         model_config = {
             "cuzov":        cached.get("cuzov"),
@@ -2884,6 +2971,16 @@ def main():
     # falling back to the legacy default.
     tls_host, tls_port = load_tls_config(base_path)
 
+    # Конфиг текстурных наборов (см. ниже) нужен только панели, а сервер
+    # отвечает то за 0.05 с, то за секунду — пусть запрос идёт, пока
+    # строится сцена.
+    from concurrent.futures import ThreadPoolExecutor
+    _net = ThreadPoolExecutor(max_workers=1, thread_name_prefix="startup-net")
+    tex_cfg_future = _net.submit(
+        TLS_client(host=tls_host, port=tls_port,
+                   timeout=300.0).get_textures_config)
+    _net.shutdown(wait=False)
+
     dpr = win.devicePixelRatio()
     init_w = max(1, round(win.panda_container.width() * dpr))
     init_h = max(1, round(win.panda_container.height() * dpr))
@@ -2911,7 +3008,7 @@ def main():
     # ------------------------------------------------------------------
     panda_app.texture_sets = {}
     try:
-        tex_cfg = panda_app.tls_client.get_textures_config()
+        tex_cfg = tex_cfg_future.result()
         if isinstance(tex_cfg, dict) and tex_cfg:
             panda_app.texture_sets = tex_cfg
             _panel_data.set_texture_sets_cache(tex_cfg)

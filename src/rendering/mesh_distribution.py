@@ -1,6 +1,5 @@
 import numpy as np
 import warp as wp
-from scipy.spatial.transform import Rotation as R
 
 @wp.kernel(enable_backward=False)
 def compute_tri_areas(
@@ -154,6 +153,8 @@ class MeshDistributor:
     def start_rendering(self, model, particle_size, particle_size_variation):
         from panda3d.core import Texture, GeomEnums
         from panda3d.core import OmniBoundingVolume
+        # scipy.spatial тянет scipy.sparse целиком — не на старте приложения.
+        from scipy.spatial.transform import Rotation as R
         # визуализация инстансингом
         self.buffer_texture = Texture()
         self.buffer_texture.setup_buffer_texture(self.n_particles * 4, Texture.T_float, Texture.F_rgba32, GeomEnums.UH_static)

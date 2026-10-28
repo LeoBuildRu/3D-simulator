@@ -78,6 +78,9 @@ class MainWindow(QMainWindow):
 
         self.panda_app = None
         self._panda_hwnd: int | None = None
+        # См. свойство depth_reconstructor: создаётся при первом обращении.
+        self._depth_reconstructor = None
+        self._depth_reconstructor_failed = False
 
         # Настройки съёмки датасета живут в config/dataset.json и правятся
         # в отдельном диалоге (вкладка «Датасет» инспектора → «Настроить»).
@@ -111,6 +114,27 @@ class MainWindow(QMainWindow):
 
     def panda_container_hwnd(self) -> int:
         return int(self.panda_container.winId())
+
+    @property
+    def depth_reconstructor(self):
+        """DepthReconstructor — при первом обращении, а не на старте.
+
+        Его модуль тянет trimesh (с networkx), scipy и skimage: на холодном
+        диске это секунды запуска, а нужен он только для подбора точек и
+        реконструкции. None, если Panda ещё нет или создать не удалось."""
+        if (self._depth_reconstructor is None and self.panda_app is not None
+                and not self._depth_reconstructor_failed):
+            try:
+                from src.rendering.depth_reconstruction import DepthReconstructor
+                dr = DepthReconstructor(self.panda_app)
+                dr.on_count = self._on_pick_count
+                dr.on_finished = self._on_reconstruct_finished
+                dr.on_picking_state = self._on_picking_state
+                self._depth_reconstructor = dr
+            except Exception as exc:
+                self._depth_reconstructor_failed = True
+                print(f"[MainWindow] DepthReconstructor init failed: {exc}")
+        return self._depth_reconstructor
 
     def attach_panda(self, panda_app) -> None:
         if self.panda_app is not None:
@@ -346,15 +370,6 @@ class MainWindow(QMainWindow):
         # ---- Depth-fill reconstruction (N-point picking) -----------
         self._active_stand_rec = None
         self._last_auto_recon_depth = ""   # de-dupe auto-reconstruct calls
-        try:
-            from src.rendering.depth_reconstruction import DepthReconstructor
-            self.depth_reconstructor = DepthReconstructor(panda_app)
-            self.depth_reconstructor.on_count = self._on_pick_count
-            self.depth_reconstructor.on_finished = self._on_reconstruct_finished
-            self.depth_reconstructor.on_picking_state = self._on_picking_state
-        except Exception as exc:
-            self.depth_reconstructor = None
-            print(f"[MainWindow] DepthReconstructor init failed: {exc}")
         self.right_panel.pointPickingToggled.connect(
             self._on_point_picking_toggled
         )
@@ -371,7 +386,7 @@ class MainWindow(QMainWindow):
         try:
             initial_key = self.right_panel.current_model_key()
             if initial_key:
-                self._on_model_set_changed(str(initial_key))
+                self._load_initial_model_set(str(initial_key))
             initial_tex = self.right_panel.current_texture_key()
             if initial_tex:
                 self._on_texture_set_changed(str(initial_tex))
@@ -452,16 +467,51 @@ class MainWindow(QMainWindow):
     # ==================================================================
     # Model / texture combo handlers
     # ==================================================================
-    def _on_model_set_changed(self, model_key: str) -> None:
+    def _load_initial_model_set(self, model_key: str) -> None:
+        """
+        Стартовая модель: конфиг, скачивание и чтение с диска (это секунды)
+        идут в фоне, чтобы окно и сцена появились сразу; в сцену модель
+        встаёт, когда всё прочитано.
+        """
+        def fetch():
+            cfg = get_model_set_config(model_key)
+            cached = (self.panda_app.prefetch_model_set(model_key, cfg)
+                      if cfg is not None else None)
+            return cfg, cached
+
+        def apply(out):
+            if str(self.right_panel.current_model_key() or "") != model_key:
+                # Пока читали, выбрали другую модель — прочитанное не нужно.
+                self.panda_app.drop_preloaded_models()
+                return
+            if isinstance(out, Exception):
+                # Не вышло в фоне — обычный путь: он сам расскажет почему.
+                self._on_model_set_changed(model_key)
+                return
+            cfg, cached = out
+            self._on_model_set_changed(model_key, cfg=cfg, cached=cached)
+
+        worker = _CallInThread(fetch, self)
+        worker.finishedWith.connect(apply)
+        worker.finished.connect(worker.deleteLater)
+        self._initial_model_worker = worker
+        worker.start()
+
+    def _on_model_set_changed(self, model_key: str, cfg: dict | None = None,
+                              cached: dict | None = None) -> None:
         """
         User picked a model in the right panel.  Download (or reuse the
         cached copy of) cuzov/napolnitel/other .bam files in
         %TEMP%/vizutil_models_cache and load them into the Panda3D scene
         via MyApp.cache_and_load_model_set.
+
+        `cfg` / `cached` — уже полученные конфиг и файлы
+        (см. _load_initial_model_set), чтобы не ходить за ними повторно.
         """
         if self.panda_app is None or not model_key:
             return
-        cfg = get_model_set_config(str(model_key))
+        if cfg is None:
+            cfg = get_model_set_config(str(model_key))
         if cfg is None:
             print(f"[ModelSet] config not found for {model_key!r}")
             return
@@ -486,7 +536,7 @@ class MainWindow(QMainWindow):
         print(f"[ModelSet] caching + loading '{model_key}' ...")
         try:
             ok = bool(self.panda_app.cache_and_load_model_set(
-                str(model_key), cfg
+                str(model_key), cfg, cached=cached
             ))
             print(f"[ModelSet] {'OK' if ok else 'FAILED'} '{model_key}'")
         except Exception as exc:
