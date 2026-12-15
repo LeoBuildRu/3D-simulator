@@ -5,6 +5,7 @@ export interface RecordMeta extends Record<string, unknown> {
 export interface RecordTexture {
   maps: { color: string; normal?: string; height?: string; detail_height?: string; ao?: string };
   projection: { mode: "bbox"; u_axis: "x" | "-x" | "y" | "-y"; v_axis: "x" | "-x" | "y" | "-y" };
+  mesh_transform?: { mirror_x: boolean };
   normal_strength?: number;
   roughness?: number;
   metalness?: number;

@@ -6,7 +6,7 @@ import { loadReferenceModel } from "./GltfLoader";
 import { loadObj } from "./ObjLoader";
 import {
   buildFillerMaterial, buildPhotoMaterial, displaceRelief, fillerTile, loadHeightMap,
-  resolveFillerTexture, setBboxUv, setWorldUv,
+  photoMirrorX, resolveFillerTexture, setBboxUv, setWorldUv,
 } from "./fillerTexture";
 
 type Mode = "standard" | "photo";
@@ -42,6 +42,7 @@ async function loadCargo(id: string, meta: RecordMeta, mode: Mode): Promise<Carg
     }
     mesh.material.dispose();
     mesh.material = material;
+    if (photo.mesh_transform?.mirror_x) mesh.applyMatrix4(photoMirrorX(mesh.geometry));
     return mesh;
   }
 

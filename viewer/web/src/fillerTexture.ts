@@ -179,6 +179,13 @@ export function setBboxUv(geom: THREE.BufferGeometry, proj: RecordTexture["proje
   geom.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
 }
 
+/** Reflect the textured cargo across the width of its model-space bounding box. */
+export function photoMirrorX(geom: THREE.BufferGeometry): THREE.Matrix4 {
+  if (!geom.boundingBox) geom.computeBoundingBox();
+  const { min, max } = geom.boundingBox!;
+  return new THREE.Matrix4().makeScale(-1, 1, 1).setPosition(min.x + max.x, 0, 0);
+}
+
 export async function buildPhotoMaterial(
   tex: RecordTexture,
 ): Promise<{ material: THREE.MeshStandardMaterial; loaded: string[]; failed: string[] }> {
